@@ -1,6 +1,7 @@
 package beam
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -252,7 +253,12 @@ func (m *Manager) startDLNAServerAndPlay(ctx context.Context, device *domain.Dev
 	serverStarted := make(chan error, 1)
 	callbackStateCh := make(chan string, dlnaCallbackQueueSize)
 	screen := &dlnaMonitorScreen{stateCh: callbackStateCh}
-	go server.StartServer(serverStarted, media, options.captions.sidecar, raw, screen)
+	// Direct play prepares captions from a reader; go2tv rejects a []byte.
+	var startSubtitles any
+	if options.captions.sidecar != nil {
+		startSubtitles = bytes.NewReader(options.captions.sidecar)
+	}
+	go server.StartServer(serverStarted, media, startSubtitles, raw, screen)
 	// StartServer signals once after binding; drain that signal before stopping
 	// it so cancellation cannot leave a listener opening after cleanup.
 	if err := <-serverStarted; err != nil {

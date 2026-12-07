@@ -565,6 +565,16 @@ func (f *fakeServer) StartServing(serverStarted chan<- error) {
 func (f *fakeServer) StartServer(serverStarted chan<- error, media, subtitles any, tvpayload *soapcalls.TVPayload, screen httphandlers.Screen) {
 	f.startServerCalled = true
 	f.lastMedia = media
+	// Mirror the real server's direct-play caption preparation, so a sidecar
+	// type go2tv no longer accepts fails here as it does on a real cast.
+	if !tvpayload.Transcode {
+		preparedURL, prepared, err := httphandlers.PrepareDLNASubtitles(tvpayload.Context(), tvpayload.SubtitlesURL, subtitles, tvpayload.FFmpegPath)
+		if err != nil {
+			serverStarted <- err
+			return
+		}
+		tvpayload.SubtitlesURL, subtitles = preparedURL, prepared
+	}
 	f.lastSubtitles = subtitles
 	f.lastScreen = screen
 	serverStarted <- nil
@@ -3503,5 +3513,28 @@ func TestSeekBeamingDeltaSurvivesUnconvertibleDuration(t *testing.T) {
 	}
 	if result.ResolvedPositionSeconds < 0 {
 		t.Fatalf("must never resolve to a negative position, got %d", result.ResolvedPositionSeconds)
+	}
+}
+
+func TestPrepareDLNALocalSubtitlesTranscodedSeekKeepsLiteralText(t *testing.T) {
+	tmpDir := t.TempDir()
+	subtitlePath := filepath.Join(tmpDir, "movie.srt")
+	srt := "1\n00:00:40,000 --> 00:00:45,000\nTom & Jerry, a < b --> c\n"
+	if err := os.WriteFile(subtitlePath, []byte(srt), 0o600); err != nil {
+		t.Fatalf("write subtitles: %v", err)
+	}
+	manager := NewManager(nil, nil, nil)
+	defer manager.Close(context.Background())
+
+	selected, err := manager.prepareDLNALocalSubtitles(context.Background(), "", subtitlePath, "", true, "receiver", nil, 30)
+	if err != nil {
+		t.Fatalf("prepare subtitles: %v", err)
+	}
+	got := string(selected.sidecar)
+	if !strings.Contains(got, "Tom & Jerry, a < b --> c") || strings.Contains(got, "&amp;") || strings.Contains(got, "&lt;") || strings.Contains(got, "&gt;") {
+		t.Fatalf("expected literal cue text in SRT, got %q", got)
+	}
+	if !strings.Contains(got, "00:00:10,000 --> 00:00:15,000") {
+		t.Fatalf("expected cue shifted by the seek offset, got %q", got)
 	}
 }

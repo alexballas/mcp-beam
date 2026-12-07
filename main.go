@@ -98,9 +98,9 @@ func main() {
 	)
 	go2tvadapters.ConfigureDiscovery(relaxedDiscovery, func(n int) {
 		logger.Warn(
-			"dlna_devices_hidden",
+			"ssdp_locations_hidden",
 			slog.Int("count", n),
-			slog.String("hint", "strict discovery hid DLNA devices behind SSDP relays, with several network addresses or on public-IP networks; set MCP_BEAM_RELAXED_DISCOVERY=true to list them"),
+			slog.String("hint", "strict discovery ignored SSDP description URLs that may include DLNA renderers behind SSDP relays, with several network addresses or on public-IP networks; set MCP_BEAM_RELAXED_DISCOVERY=true if a renderer is missing"),
 		)
 	})
 	discoverySvc := discovery.NewService(bundle.Discovery, runCtx)

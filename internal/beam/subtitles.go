@@ -1,9 +1,11 @@
 package beam
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"os"
 	"path/filepath"
@@ -21,7 +23,7 @@ type localSubtitles struct {
 	embedded    *utils.EmbeddedSubtitle
 	warnings    []string
 	closer      io.Closer
-	sidecar     any
+	sidecar     []byte
 }
 
 func (m *Manager) prepareLocalSubtitles(
@@ -85,7 +87,12 @@ func (m *Manager) prepareDLNALocalSubtitles(
 	if transcoding && seekSeconds > 0 {
 		data, err = utils.SubtitlesForPlaybackContext(ctx, sourcePath, seekSeconds, ffmpegPath)
 		if err == nil {
-			data, err = utils.SubtitlesReaderToSRT(ctx, strings.NewReader(string(data)), ".vtt", ffmpegPath)
+			data, err = utils.SubtitlesReaderToSRT(ctx, bytes.NewReader(data), ".vtt", ffmpegPath)
+		}
+		if err == nil {
+			// The WebVTT step escapes cue text (&amp;, &lt;, --&gt;) and the
+			// SRT conversion keeps the entities, which renderers show verbatim.
+			data = []byte(html.UnescapeString(string(data)))
 		}
 	} else {
 		data, err = utils.SubtitlesReaderToSRT(ctx, file, filepath.Ext(sourcePath), ffmpegPath)

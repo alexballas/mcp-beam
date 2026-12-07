@@ -728,7 +728,7 @@ Security controls:
 - Wildcard bind addresses (`0.0.0.0`, `::`) are blocked by default.
 - Temporary media routes use random, unguessable tokens.
 - Session ownership is process-local and in-memory.
-- DLNA discovery is strict by default: device descriptions are fetched only from private IPv4 addresses that match the SSDP reply's source, so other LAN hosts cannot make `mcp-beam` contact internet, loopback or cloud metadata addresses.
+- DLNA discovery is strict by default: SSDP device descriptions are fetched only from private IPv4 addresses that match the reply's source, so other LAN hosts cannot use SSDP replies to make `mcp-beam` contact internet, loopback or cloud metadata addresses.
 
 Recommended production baseline:
 - Keep `MCP_BEAM_ALLOW_LOOPBACK_URLS=false` unless explicitly needed for local-only testing.
@@ -817,8 +817,8 @@ Discovery issues:
 - If no devices are returned, increase `timeout_ms`.
 - Set `include_unreachable=true` for debugging.
 - Verify firewall/network discovery access.
-- A DLNA device behind an SSDP relay, with several network addresses or on a public-IP network is hidden by strict discovery; the server logs `dlna_devices_hidden` when that happens. Set `MCP_BEAM_RELAXED_DISCOVERY=true` to list it.
-- DLNA devices that advertise a hostname or IPv6 address in their SSDP `LOCATION` are not discovered.
+- Strict discovery hides DLNA devices behind an SSDP relay, with several network addresses or on a public-IP network. When a scan ignores SSDP description URLs for this reason, the server logs `ssdp_locations_hidden` with their count (routers and other UPnP devices count too). Set `MCP_BEAM_RELAXED_DISCOVERY=true` to list such renderers.
+- DLNA devices that advertise a hostname or IPv6 address in their SSDP `LOCATION` are not discovered in either mode, and `target_device` only accepts discovered devices, so they cannot be used.
 
 Startup issues:
 - Verify command path and executable permissions.
