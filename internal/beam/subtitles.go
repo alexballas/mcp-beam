@@ -117,10 +117,7 @@ func (m *Manager) selectLocalSubtitles(
 	embeddedTrack *int,
 ) (localSubtitles, string, error) {
 	selected := localSubtitles{}
-	mode = strings.ToLower(strings.TrimSpace(mode))
-	if mode == "" {
-		mode = "auto"
-	}
+	mode = normalizedPlaybackSubtitleMode(mode)
 	switch mode {
 	case "off":
 		return selected, "", nil

@@ -232,16 +232,9 @@ func (m *Manager) prepareTorrent(ctx context.Context, req domain.BeamRequest) (_
 }
 
 func (m *Manager) newTorrentSession(ctx context.Context, input string) (torrentSession, error) {
-	if m.openTorrent != nil {
-		session, err := m.openTorrent(ctx, input)
-		// An interface wrapping Open's nil *Session is non-nil. Normalize it
-		// before error cleanup so malformed inputs cannot panic in Close.
-		if concrete, ok := session.(*torrentstream.Session); ok && concrete == nil {
-			return nil, err
-		}
-		return session, err
-	}
 	session, err := torrentstream.Open(ctx, input)
+	// An interface wrapping Open's nil *Session is non-nil. Return a plain
+	// nil so malformed inputs cannot panic in Close.
 	if session == nil {
 		return nil, err
 	}

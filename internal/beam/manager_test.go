@@ -26,7 +26,6 @@ type fakeDiscovery struct {
 	err           error
 	calls         int
 	timeoutCalls  []int
-	includeCalls  []bool
 	devicesByCall [][]domain.Device
 	errsByCall    []error
 	// refreshBeforeCall records how many ListLocalHardware calls had
@@ -43,7 +42,6 @@ func (f *fakeDiscovery) Refresh(_ context.Context, timeoutMS int) error {
 
 func (f *fakeDiscovery) ListLocalHardware(ctx context.Context, timeoutMS int, includeUnreachable bool) ([]domain.Device, error) {
 	f.timeoutCalls = append(f.timeoutCalls, timeoutMS)
-	f.includeCalls = append(f.includeCalls, includeUnreachable)
 	callIdx := f.calls
 	f.calls++
 
@@ -142,10 +140,6 @@ type fakeCastClient struct {
 	mu sync.Mutex
 }
 
-func (f *fakeCastClient) Connect() error {
-	return f.ConnectContext(context.Background())
-}
-
 func (f *fakeCastClient) ConnectContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -170,10 +164,6 @@ func (f *fakeCastClient) ConnectContext(ctx context.Context) error {
 		}
 	}
 	return f.connectErr
-}
-
-func (f *fakeCastClient) Load(mediaURL, contentType, title string, startTime int, duration float64, subtitleURL string, live bool) error {
-	return f.loadContext(context.Background(), mediaURL, contentType, title, startTime, duration, subtitleURL, live)
 }
 
 func (f *fakeCastClient) loadContext(ctx context.Context, mediaURL, contentType, title string, startTime int, duration float64, subtitleURL string, live bool) error {
@@ -299,7 +289,6 @@ type fakeDLNAFactory struct {
 
 	calls       int
 	lastOptions *soapcalls.Options
-	seenOptions []*soapcalls.Options
 }
 
 func (f *fakeDLNAFactory) NewTVPayload(o *soapcalls.Options) (adapters.DLNAPayload, error) {
@@ -328,7 +317,6 @@ func (f *fakeDLNAFactory) NewTVPayload(o *soapcalls.Options) (adapters.DLNAPaylo
 	if o != nil {
 		optCopy := *o
 		f.lastOptions = &optCopy
-		f.seenOptions = append(f.seenOptions, &optCopy)
 	}
 	return p, nil
 }
@@ -490,15 +478,6 @@ func (f *fakeDLNAPayload) MediaURL() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.mediaURL
-}
-
-func (f *fakeDLNAPayload) SetMediaURL(mediaURL string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.mediaURL = mediaURL
-	if f.rawPayload != nil {
-		f.rawPayload.MediaURL = mediaURL
-	}
 }
 
 func (f *fakeDLNAPayload) RawPayload() *soapcalls.TVPayload {
@@ -3038,7 +3017,7 @@ func TestShutdownSessionStopsDLNABeforeCancelingMonitorContext(t *testing.T) {
 		monitorCancel: cancel,
 	}
 
-	if err := shutdownSession(sess, true); err != nil {
+	if err := shutdownSession(sess); err != nil {
 		t.Fatalf("shutdown session: %v", err)
 	}
 	if payload.actionCount("Stop") != 1 {

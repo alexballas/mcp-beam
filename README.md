@@ -39,6 +39,7 @@ It exposes eight tools:
 - [Installation](#installation)
 - [Runtime Dependencies](#runtime-dependencies)
   - [Go Installation](#go-installation)
+  - [FFmpeg Installation](#ffmpeg-installation)
 - [Protocol Support](#protocol-support)
 - [Tool Reference](#tool-reference)
 - [Transcode Behavior](#transcode-behavior)
@@ -317,6 +318,8 @@ go version
 ```
 
 Should output: `go1.27.0` or higher.
+
+### FFmpeg Installation
 
 Install examples:
 - Linux: package manager (for example `sudo apt install ffmpeg`)

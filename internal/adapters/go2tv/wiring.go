@@ -158,10 +158,6 @@ func (d *DLNAPayloadAdapter) MediaURL() string {
 	return d.payload.MediaURL
 }
 
-func (d *DLNAPayloadAdapter) SetMediaURL(mediaURL string) {
-	d.payload.MediaURL = mediaURL
-}
-
 func (d *DLNAPayloadAdapter) RawPayload() *soapcalls.TVPayload {
 	return d.payload
 }
