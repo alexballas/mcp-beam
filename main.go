@@ -88,12 +88,21 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
 		Level: logLevel,
 	}))
+	relaxedDiscovery := boolEnv("MCP_BEAM_RELAXED_DISCOVERY", false)
 	logger.Info(
 		"mcp_server_start",
 		slog.String("server", "mcp-beam"),
 		slog.String("version", buildinfo.Version),
 		slog.String("log_level", logLevel.String()),
+		slog.Bool("relaxed_discovery", relaxedDiscovery),
 	)
+	go2tvadapters.ConfigureDiscovery(relaxedDiscovery, func(n int) {
+		logger.Warn(
+			"dlna_devices_hidden",
+			slog.Int("count", n),
+			slog.String("hint", "strict discovery hid DLNA devices behind SSDP relays, with several network addresses or on public-IP networks; set MCP_BEAM_RELAXED_DISCOVERY=true to list them"),
+		)
+	})
 	discoverySvc := discovery.NewService(bundle.Discovery, runCtx)
 	discoverySvc.Start()
 	beamManager := beam.NewManager(discoverySvc, bundle.CastFactory, bundle.DLNAFactory)
