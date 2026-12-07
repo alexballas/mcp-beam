@@ -3,7 +3,7 @@
 ![mcp-beam app icon](./assets/mcp-beam.png)
 
 ![CI](https://github.com/alexballas/mcp-beam/actions/workflows/ci.yml/badge.svg)
-![Go 1.26.9+](https://img.shields.io/badge/Go-1.26.9%2B-00ADD8?logo=go)
+![Go 1.27+](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go)
 
 ## Demo
 
@@ -39,6 +39,7 @@ It exposes eight tools:
 - [Installation](#installation)
 - [Runtime Dependencies](#runtime-dependencies)
   - [Go Installation](#go-installation)
+  - [FFmpeg Installation](#ffmpeg-installation)
 - [Protocol Support](#protocol-support)
 - [Tool Reference](#tool-reference)
 - [Transcode Behavior](#transcode-behavior)
@@ -85,7 +86,7 @@ Generic JSON configuration (for MCP hosts using `mcpServers`):
 ```
 
 Notes:
-- Requires `go` in `PATH` (Go `1.26.9+`).
+- Requires `go` in `PATH` (Go `1.27+`).
 - The first run may be slower due to module download/build.
 
 ### 2) Verify the server binary/module wiring
@@ -282,7 +283,7 @@ MCP config for a local binary:
 
 ## Runtime Dependencies
 
-- `go` (Go 1.26.9+) is required when using `go run`, building locally, or packaging releases. See [Go Installation](#go-installation) below.
+- `go` (Go 1.27+) is required when using `go run`, building locally, or packaging releases. See [Go Installation](#go-installation) below.
 - Downloaded release binaries do not require a local Go installation.
 - `ffmpeg` and `ffprobe` are optional for non-transcoding paths, but recommended.
   - If transcoding is required and `ffmpeg` is unavailable, calls return `FFMPEG_NOT_FOUND`.
@@ -316,7 +317,9 @@ Download and install from https://go.dev/dl/
 go version
 ```
 
-Should output: `go1.26.9` or higher.
+Should output: `go1.27.0` or higher.
+
+### FFmpeg Installation
 
 Install examples:
 - Linux: package manager (for example `sudo apt install ffmpeg`)
@@ -716,6 +719,7 @@ Common tool error codes:
 | `MCP_BEAM_ALLOW_WILDCARD_BIND` | `false` | Allows wildcard bind addresses when `true`. |
 | `MCP_BEAM_LOG_LEVEL` | `info` | Server log level: `debug`, `info`, `warn`, `error`. |
 | `MCP_BEAM_HANDLE_SIGINT` | `false` | Handles `SIGINT` internally when `true`; by default, MCP hosts control interrupt handling. |
+| `MCP_BEAM_RELAXED_DISCOVERY` | `false` | Also lists DLNA devices behind SSDP relays, with several network addresses or on public-IP networks, which strict discovery hides. Any LAN host can then make discovery contact other addresses. |
 
 ## Security
 
@@ -727,10 +731,12 @@ Security controls:
 - Wildcard bind addresses (`0.0.0.0`, `::`) are blocked by default.
 - Temporary media routes use random, unguessable tokens.
 - Session ownership is process-local and in-memory.
+- DLNA discovery is strict by default: SSDP device descriptions are fetched only from private IPv4 addresses that match the reply's source, so other LAN hosts cannot use SSDP replies to make `mcp-beam` contact internet, loopback or cloud metadata addresses.
 
 Recommended production baseline:
 - Keep `MCP_BEAM_ALLOW_LOOPBACK_URLS=false` unless explicitly needed for local-only testing.
 - Keep `MCP_BEAM_ALLOW_WILDCARD_BIND=false`.
+- Keep `MCP_BEAM_RELAXED_DISCOVERY=false` unless a DLNA device you need is hidden.
 - Enable `MCP_BEAM_STRICT_PATH_POLICY=true` with explicit `MCP_BEAM_ALLOWED_PATH_PREFIXES`.
 - Run `mcp-beam` under a least-privilege OS account.
 
@@ -814,6 +820,8 @@ Discovery issues:
 - If no devices are returned, increase `timeout_ms`.
 - Set `include_unreachable=true` for debugging.
 - Verify firewall/network discovery access.
+- Strict discovery hides DLNA devices behind an SSDP relay, with several network addresses or on a public-IP network. When a scan ignores SSDP description URLs for this reason, the server logs `ssdp_locations_hidden` with their count (routers and other UPnP devices count too). Set `MCP_BEAM_RELAXED_DISCOVERY=true` to list such renderers.
+- DLNA devices that advertise a hostname or IPv6 address in their SSDP `LOCATION` are not discovered in either mode, and `target_device` only accepts discovered devices, so they cannot be used.
 
 Startup issues:
 - Verify command path and executable permissions.
@@ -822,7 +830,7 @@ Startup issues:
 
 ## Development
 
-The Go2TV revision pinned in `go.mod` includes the public `torrentstream`, `mediasource`, and `castsubtitles` packages and synchronized DLNA control and stream APIs. Builds use the published dependency without a local Go2TV checkout. The minimum Go version is 1.26.9, matching the upstream module.
+The Go2TV revision pinned in `go.mod` includes the public `torrentstream`, `mediasource`, and `castsubtitles` packages and synchronized DLNA control and stream APIs. Builds use the published dependency without a local Go2TV checkout. The minimum Go version is 1.27, matching the upstream module.
 
 To develop against a local Go2TV checkout, use a separate Go workspace and point `GOWORK` at it when building. Keep temporary checkout paths out of `go.mod`.
 

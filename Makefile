@@ -36,7 +36,7 @@ lint:
 	mkdir -p "$(GOCACHE)"
 	$(GOENV) $(GO) vet ./...
 	@if command -v staticcheck >/dev/null 2>&1; then \
-		if staticcheck -debug.version 2>/dev/null | rg -q "Compiled with Go version: go1\\.(2[6-9]|[3-9][0-9])"; then \
+		if staticcheck -debug.version 2>/dev/null | rg -q "Compiled with Go version: go1\\.(2[7-9]|[3-9][0-9])"; then \
 			$(GOENV) staticcheck ./...; \
 		else \
 			echo "staticcheck built with older Go toolchain; skipping"; \

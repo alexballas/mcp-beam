@@ -48,7 +48,6 @@ type DLNAPayload interface {
 	ListenAddress() string
 	SetContext(ctx context.Context)
 	MediaURL() string
-	SetMediaURL(mediaURL string)
 	RawPayload() *soapcalls.TVPayload
 }
 

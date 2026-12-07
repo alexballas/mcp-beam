@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"strings"
 	"sync"
 
 	"go2tv.app/go2tv/v2/castprotocol"
@@ -82,10 +81,7 @@ func (m *Manager) seekChromecastTranscoded(ctx context.Context, sess *session, r
 		EmbeddedSubtitle: captions.embedded, SeekSeconds: resolvedSeconds,
 		SubtitleSize: utils.SubtitleSizeMedium,
 	}
-	mode := strings.ToLower(strings.TrimSpace(plan.subtitleMode))
-	if mode == "" {
-		mode = "auto"
-	}
+	mode := normalizedPlaybackSubtitleMode(plan.subtitleMode)
 	if plan.torrentSource != nil && plan.torrentSubtitleRoute == "" && captions.burnPath == "" && captions.embedded == nil && (mode == "auto" || mode == "burn") {
 		opts.TorrentSource = plan.torrentSource
 	}
