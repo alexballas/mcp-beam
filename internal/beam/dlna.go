@@ -1,6 +1,7 @@
 package beam
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -106,7 +107,7 @@ func (m *Manager) prepareDLNAFilePlayback(ctx context.Context, req domain.BeamRe
 			warnings = append(warnings, "DLNA progressive embedded captions require subtitle_mode=burn and transcoding, or an external subtitles_path")
 		}
 	}
-	prepared, err := m.startDLNAServerAndPlay(ctx, device, source, mediaType, source, transcoding, ffmpegPath, startSeconds(req.StartSeconds), options)
+	prepared, err := m.startDLNAServerAndPlay(ctx, device, mediaType, source, transcoding, ffmpegPath, startSeconds(req.StartSeconds), options)
 	if err != nil {
 		captions.closeTemporarySource()
 		return nil, err
@@ -141,7 +142,7 @@ func (m *Manager) prepareDLNAURLPlayback(ctx context.Context, req domain.BeamReq
 			return nil, err
 		}
 	}
-	_, mediaType, mediaCloser, err := m.prepareRetainedURLMedia(prepareCtx, sourceURL)
+	mediaType, mediaCloser, err := m.prepareRetainedURLMedia(prepareCtx, sourceURL)
 	if err != nil {
 		if prepareCtx.Err() != nil {
 			return nil, prepareCtx.Err()
@@ -182,7 +183,7 @@ func (m *Manager) prepareDLNAURLPlayback(ctx context.Context, req domain.BeamReq
 			return nil, err
 		}
 	}
-	prepared, err := m.startDLNAServerAndPlay(ctx, device, sourceURL, mediaType, sourceURL, transcoding, ffmpegPath, startSeconds(req.StartSeconds), dlnaPlaybackOptions{captions: captions})
+	prepared, err := m.startDLNAServerAndPlay(ctx, device, mediaType, sourceURL, transcoding, ffmpegPath, startSeconds(req.StartSeconds), dlnaPlaybackOptions{captions: captions})
 	if err != nil {
 		captions.closeTemporarySource()
 		return nil, err
@@ -200,7 +201,7 @@ func (m *Manager) prepareDLNAURLPlayback(ctx context.Context, req domain.BeamReq
 // startDLNAServerAndPlay takes the caller's context. Startup, Play1 and the
 // start seek each derive their own deadline from it, so a slow phase cannot
 // spend the next one's budget.
-func (m *Manager) startDLNAServerAndPlay(ctx context.Context, device *domain.Device, media any, mediaType, mediaPath string, transcoding bool, ffmpegPath string, startAtSeconds int, options dlnaPlaybackOptions) (*preparedDLNA, error) {
+func (m *Manager) startDLNAServerAndPlay(ctx context.Context, device *domain.Device, mediaType, mediaPath string, transcoding bool, ffmpegPath string, startAtSeconds int, options dlnaPlaybackOptions) (*preparedDLNA, error) {
 	startupCtx, cancel := m.operationContext(ctx)
 	defer cancel()
 	// The payload context lives as long as the session: go2tv's subscription
@@ -226,15 +227,14 @@ func (m *Manager) startDLNAServerAndPlay(ctx context.Context, device *domain.Dev
 	if raw == nil {
 		return nil, toolError("INTERNAL_ERROR", "DLNA payload details are unavailable")
 	}
-	if sourceURL, ok := media.(string); ok {
-		if parsed, parseErr := url.Parse(sourceURL); parseErr == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") {
-			if transcoding {
-				media = dlnaURLTranscodeHandler(sourceURL, raw)
-			} else {
-				media, proxyCloser, err = nativeURLProxy(sourceURL, mediaType)
-				if err != nil {
-					return nil, err
-				}
+	var media any = mediaPath
+	if parsed, parseErr := url.Parse(mediaPath); parseErr == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") {
+		if transcoding {
+			media = dlnaURLTranscodeHandler(mediaPath, raw)
+		} else {
+			media, proxyCloser, err = nativeURLProxy(mediaPath, mediaType)
+			if err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -252,7 +252,12 @@ func (m *Manager) startDLNAServerAndPlay(ctx context.Context, device *domain.Dev
 	serverStarted := make(chan error, 1)
 	callbackStateCh := make(chan string, dlnaCallbackQueueSize)
 	screen := &dlnaMonitorScreen{stateCh: callbackStateCh}
-	go server.StartServer(serverStarted, media, options.captions.sidecar, raw, screen)
+	// Direct play prepares captions from a reader; go2tv rejects a []byte.
+	var startSubtitles any
+	if options.captions.sidecar != nil {
+		startSubtitles = bytes.NewReader(options.captions.sidecar)
+	}
+	go server.StartServer(serverStarted, media, startSubtitles, raw, screen)
 	// StartServer signals once after binding; drain that signal before stopping
 	// it so cancellation cannot leave a listener opening after cleanup.
 	if err := <-serverStarted; err != nil {

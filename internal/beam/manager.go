@@ -25,7 +25,6 @@ import (
 	"go2tv.app/go2tv/v2/mediasource"
 	"go2tv.app/go2tv/v2/metadata"
 	"go2tv.app/go2tv/v2/soapcalls"
-	"go2tv.app/go2tv/v2/torrentstream"
 	"go2tv.app/go2tv/v2/utils"
 	"go2tv.app/mcp-beam/internal/adapters"
 	"go2tv.app/mcp-beam/internal/domain"
@@ -99,7 +98,6 @@ type Manager struct {
 	lookPath               func(file string) (string, error)
 	listenAddressForDevice func(deviceAddress string) (string, error)
 	prepareURLMedia        func(ctx context.Context, sourceURL string) (any, string, error)
-	openTorrent            func(context.Context, string) (torrentSession, error)
 	torrentContext         context.Context
 	torrentCancel          context.CancelFunc
 
@@ -169,11 +167,10 @@ type session struct {
 	monitorDone   chan struct{}
 	callbackCh    <-chan string
 
-	stateMu          sync.Mutex
-	lastDLNAState    string
-	lastDLNAPosition string
-	callbackSeen     bool
-	pollingSeen      bool
+	stateMu       sync.Mutex
+	lastDLNAState string
+	callbackSeen  bool
+	pollingSeen   bool
 
 	createdAt         time.Time
 	lastObservedAt    time.Time
@@ -233,16 +230,13 @@ func NewManager(discovery deviceLister, castFactory adapters.CastFactory, dlnaFa
 	torrentCtx, torrentCancel := context.WithCancel(context.Background())
 	allowedPathPrefixes := parseAllowedPathPrefixes(os.Getenv("MCP_BEAM_ALLOWED_PATH_PREFIXES"))
 	manager := &Manager{
-		discovery:              discovery,
-		castFactory:            castFactory,
-		dlnaFactory:            dlnaFactory,
-		serverFactory:          go2TVStreamServerFactory{},
-		lookPath:               exec.LookPath,
-		listenAddressForDevice: utils.URLtoListenIPandPort,
-		prepareURLMedia:        utils.PrepareURLMedia,
-		openTorrent: func(ctx context.Context, source string) (torrentSession, error) {
-			return torrentstream.Open(ctx, source)
-		},
+		discovery:                   discovery,
+		castFactory:                 castFactory,
+		dlnaFactory:                 dlnaFactory,
+		serverFactory:               go2TVStreamServerFactory{},
+		lookPath:                    exec.LookPath,
+		listenAddressForDevice:      utils.URLtoListenIPandPort,
+		prepareURLMedia:             utils.PrepareURLMedia,
 		torrentContext:              torrentCtx,
 		torrentCancel:               torrentCancel,
 		dlnaPollEvery:               dlnaPollInterval,
@@ -384,7 +378,7 @@ func (m *Manager) StopBeaming(_ context.Context, req domain.StopRequest) (*domai
 		return nil, toolError("DEVICE_NOT_FOUND", "no active session matches the provided target")
 	}
 
-	shutdown := shutdownSessionWithReport(sess, true)
+	shutdown := shutdownSessionWithReport(sess)
 	if err := shutdown.stopErr(); err != nil {
 		return nil, toolError("PROTOCOL_ERROR", err.Error())
 	}
@@ -602,7 +596,6 @@ func (m *Manager) SeekBeaming(ctx context.Context, req domain.SeekRequest) (*dom
 			reltime = utils.SecondsToClockTime(0)
 		}
 		sess.stateMu.Lock()
-		sess.lastDLNAPosition = reltime
 		sess.recordObservationLocked("playing", reltime, observedAt)
 		sess.stateMu.Unlock()
 	default:
@@ -881,16 +874,16 @@ func (m *Manager) beamChromecast(ctx context.Context, req domain.BeamRequest, de
 		sess.seekOffset = startSeconds(req.StartSeconds)
 	}
 	if err := ctx.Err(); err != nil {
-		_ = shutdownSession(sess, true)
+		_ = shutdownSession(sess)
 		return nil, err
 	}
 	m.initializeSessionLifecycle(sess, "buffering", "")
 	replaced, stored := m.storeSession(sess)
 	if !stored {
-		_ = shutdownSession(sess, true)
+		_ = shutdownSession(sess)
 		return nil, toolError("INTERNAL_ERROR", "beam manager is shutting down")
 	}
-	_ = shutdownSession(replaced, true)
+	_ = shutdownSession(replaced)
 
 	return &domain.BeamResult{
 		OK:          true,
@@ -1020,7 +1013,7 @@ func (m *Manager) beamDLNA(ctx context.Context, req domain.BeamRequest, device *
 	}
 	if err := ctx.Err(); err != nil {
 		close(sess.monitorDone)
-		_ = shutdownSession(sess, true)
+		_ = shutdownSession(sess)
 		return nil, err
 	}
 	m.initializeSessionLifecycle(sess, "buffering", "")
@@ -1032,10 +1025,10 @@ func (m *Manager) beamDLNA(ctx context.Context, req domain.BeamRequest, device *
 
 	replaced, stored := m.storeSession(sess)
 	if !stored {
-		_ = shutdownSession(sess, true)
+		_ = shutdownSession(sess)
 		return nil, toolError("INTERNAL_ERROR", "beam manager is shutting down")
 	}
-	_ = shutdownSession(replaced, true)
+	_ = shutdownSession(replaced)
 
 	return &domain.BeamResult{
 		OK:          true,
@@ -1184,9 +1177,6 @@ func (s *session) recordDLNAState(state, position string, fromCallback bool, obs
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	s.lastDLNAState = state
-	if strings.TrimSpace(position) != "" {
-		s.lastDLNAPosition = strings.TrimSpace(position)
-	}
 	if fromCallback {
 		s.callbackSeen = true
 	} else {
@@ -1290,10 +1280,6 @@ func (m *Manager) newStreamServer(deviceAddress string) (string, streamServer, e
 }
 
 func (m *Manager) withRetry(ctx context.Context, call func() error) error {
-	return m.withRetryRunner(ctx, call)
-}
-
-func (m *Manager) withRetryRunner(ctx context.Context, call func() error) error {
 	return m.withRetryUsing(ctx, call, isTransientNetworkError, runCallWithContext)
 }
 
@@ -1323,19 +1309,7 @@ func (m *Manager) withRetryUsing(ctx context.Context, call func() error, retryab
 		return errors.New("retry call is nil")
 	}
 
-	attempts := m.retryAttempts
-	if attempts <= 0 {
-		attempts = 1
-	}
-	baseBackoff := m.retryBaseBackoff
-	if baseBackoff < 0 {
-		baseBackoff = 0
-	}
-	maxBackoff := m.retryMaxBackoff
-	if maxBackoff < baseBackoff {
-		maxBackoff = baseBackoff
-	}
-
+	attempts, baseBackoff, maxBackoff := m.retrySettings()
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
 		err := run(ctx, call)
@@ -1356,6 +1330,15 @@ func (m *Manager) withRetryUsing(ctx context.Context, call func() error, retryab
 		}
 	}
 	return lastErr
+}
+
+// retrySettings returns the configured attempt count and backoff bounds,
+// clamped to usable values.
+func (m *Manager) retrySettings() (attempts int, baseBackoff, maxBackoff time.Duration) {
+	attempts = max(m.retryAttempts, 1)
+	baseBackoff = max(m.retryBaseBackoff, 0)
+	maxBackoff = max(m.retryMaxBackoff, baseBackoff)
+	return attempts, baseBackoff, maxBackoff
 }
 
 func runCallWithContext(ctx context.Context, call func() error) error {
@@ -1916,7 +1899,7 @@ func (m *Manager) cleanupSweep() {
 			continue
 		}
 		detached := m.detachSessionByID(sess.ID)
-		_ = shutdownSession(detached, true)
+		_ = shutdownSession(detached)
 	}
 }
 
@@ -2065,7 +2048,7 @@ func (m *Manager) Close(ctx context.Context) error {
 		sessions := m.detachAllSessions()
 		var errs []string
 		for _, sess := range sessions {
-			if err := shutdownSession(sess, true); err != nil {
+			if err := shutdownSession(sess); err != nil {
 				errs = append(errs, err.Error())
 			}
 		}
@@ -2083,8 +2066,8 @@ func (m *Manager) isClosed() bool {
 	return m.closed
 }
 
-func shutdownSession(sess *session, stopMedia bool) error {
-	return shutdownSessionWithReport(sess, stopMedia).err()
+func shutdownSession(sess *session) error {
+	return shutdownSessionWithReport(sess).err()
 }
 
 type sessionShutdownReport struct {
@@ -2116,7 +2099,7 @@ func (r sessionShutdownReport) warnings() []string {
 	return append([]string{}, r.cleanupWarnings...)
 }
 
-func shutdownSessionWithReport(sess *session, stopMedia bool) sessionShutdownReport {
+func shutdownSessionWithReport(sess *session) sessionShutdownReport {
 	var report sessionShutdownReport
 	if sess == nil {
 		return report
@@ -2137,16 +2120,14 @@ func shutdownSessionWithReport(sess *session, stopMedia bool) sessionShutdownRep
 		defer sess.playbackMu.Unlock()
 		sess.closed = true
 		if sess.castClient != nil {
-			if stopMedia {
-				if err := sess.castClient.Stop(); err != nil {
-					report.stopErrors = append(report.stopErrors, fmt.Sprintf("stop: %v", err))
-				}
+			if err := sess.castClient.Stop(); err != nil {
+				report.stopErrors = append(report.stopErrors, fmt.Sprintf("stop: %v", err))
 			}
 			if err := sess.castClient.Close(true); err != nil {
 				report.cleanupWarnings = append(report.cleanupWarnings, fmt.Sprintf("close: %v", err))
 			}
 		}
-		if sess.dlnaPayload != nil && stopMedia {
+		if sess.dlnaPayload != nil {
 			if warning, err := stopDLNAPayload(sess.dlnaPayload); err != nil {
 				report.stopErrors = append(report.stopErrors, fmt.Sprintf("stop: %v", err))
 			} else if warning != "" {

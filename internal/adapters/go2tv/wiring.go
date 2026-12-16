@@ -24,6 +24,18 @@ func NewBundle() Bundle {
 	}
 }
 
+// ConfigureDiscovery sets go2tv's process-wide SSDP policy; call it before
+// discovery starts. By default go2tv only fetches DLNA descriptions from
+// private addresses that match the reply's UDP source. relaxed also lists
+// devices behind SSDP relays, with several addresses or on public-IP
+// networks, at the cost of letting any LAN host make discovery contact other
+// addresses. onHidden, when non-nil, receives how many description URLs a
+// strict scan hid; go2tv rate-limits it.
+func ConfigureDiscovery(relaxed bool, onHidden func(n int)) {
+	devices.SetRelaxedDiscovery(relaxed)
+	devices.SetHiddenNoticeFunc(onHidden)
+}
+
 type DiscoveryAdapter struct{}
 
 func (DiscoveryAdapter) StartDiscovery(ctx context.Context) {
@@ -144,10 +156,6 @@ func (d *DLNAPayloadAdapter) SetContext(ctx context.Context) {
 
 func (d *DLNAPayloadAdapter) MediaURL() string {
 	return d.payload.MediaURL
-}
-
-func (d *DLNAPayloadAdapter) SetMediaURL(mediaURL string) {
-	d.payload.MediaURL = mediaURL
 }
 
 func (d *DLNAPayloadAdapter) RawPayload() *soapcalls.TVPayload {

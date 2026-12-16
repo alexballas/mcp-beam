@@ -1285,7 +1285,7 @@ func staticTools() []tool {
 				"properties": map[string]any{
 					"timeout_ms": map[string]any{
 						"type":        "integer",
-						"minimum":     100,
+						"minimum":     minDiscoveryTimeoutMS,
 						"default":     defaultDiscoveryTimeoutMS,
 						"description": "Discovery timeout in milliseconds. Increase this if devices are slow to respond.",
 					},

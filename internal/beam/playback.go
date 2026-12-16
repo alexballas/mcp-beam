@@ -155,7 +155,7 @@ func (m *Manager) prepareURLPlayback(ctx context.Context, req domain.BeamRequest
 		}
 		return m.prepareDirectURLPlayback(ctx, req, device, "application/vnd.apple.mpegurl", []string{})
 	}
-	_, mediaType, mediaCloser, err := m.prepareRetainedURLMedia(ctx, sourceURL)
+	mediaType, mediaCloser, err := m.prepareRetainedURLMedia(ctx, sourceURL)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

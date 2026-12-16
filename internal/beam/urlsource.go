@@ -10,23 +10,18 @@ import (
 // prepareRetainedURLMedia gives an HTTP body its own playback lifetime. Fetching
 // follows the preparation context; successful acquisition detaches from that
 // context so completing preparation does not abort the receiver's stream.
-func (m *Manager) prepareRetainedURLMedia(ctx context.Context, sourceURL string) (any, string, io.Closer, error) {
+func (m *Manager) prepareRetainedURLMedia(ctx context.Context, sourceURL string) (string, io.Closer, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	attempts := m.retryAttempts
-	if attempts <= 0 {
-		attempts = 1
-	}
-	baseBackoff := max(m.retryBaseBackoff, 0)
-	maxBackoff := max(m.retryMaxBackoff, baseBackoff)
+	attempts, baseBackoff, maxBackoff := m.retrySettings()
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return nil, "", nil, err
+			return "", nil, err
 		}
 		if m.torrentContext != nil && m.torrentContext.Err() != nil {
-			return nil, "", nil, m.torrentContext.Err()
+			return "", nil, m.torrentContext.Err()
 		}
 		sourceCtx, cancelSource := context.WithCancel(context.WithoutCancel(ctx))
 		retained := &urlSourceCloser{cancel: cancelSource}
@@ -49,18 +44,18 @@ func (m *Manager) prepareRetainedURLMedia(ctx context.Context, sourceURL string)
 			err = context.Canceled
 		}
 		if err == nil {
-			return media, mediaType, retained, nil
+			return mediaType, retained, nil
 		}
 		_ = retained.Close()
 		lastErr = err
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || attempt >= attempts || !isTransientNetworkError(err) {
-			return nil, "", nil, err
+			return "", nil, err
 		}
 		if err := waitForBackoff(ctx, backoffForAttempt(baseBackoff, maxBackoff, attempt)); err != nil {
-			return nil, "", nil, err
+			return "", nil, err
 		}
 	}
-	return nil, "", nil, lastErr
+	return "", nil, lastErr
 }
 
 type urlSourceCloser struct {

@@ -26,7 +26,6 @@ type fakeDiscovery struct {
 	err           error
 	calls         int
 	timeoutCalls  []int
-	includeCalls  []bool
 	devicesByCall [][]domain.Device
 	errsByCall    []error
 	// refreshBeforeCall records how many ListLocalHardware calls had
@@ -43,7 +42,6 @@ func (f *fakeDiscovery) Refresh(_ context.Context, timeoutMS int) error {
 
 func (f *fakeDiscovery) ListLocalHardware(ctx context.Context, timeoutMS int, includeUnreachable bool) ([]domain.Device, error) {
 	f.timeoutCalls = append(f.timeoutCalls, timeoutMS)
-	f.includeCalls = append(f.includeCalls, includeUnreachable)
 	callIdx := f.calls
 	f.calls++
 
@@ -142,10 +140,6 @@ type fakeCastClient struct {
 	mu sync.Mutex
 }
 
-func (f *fakeCastClient) Connect() error {
-	return f.ConnectContext(context.Background())
-}
-
 func (f *fakeCastClient) ConnectContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -170,10 +164,6 @@ func (f *fakeCastClient) ConnectContext(ctx context.Context) error {
 		}
 	}
 	return f.connectErr
-}
-
-func (f *fakeCastClient) Load(mediaURL, contentType, title string, startTime int, duration float64, subtitleURL string, live bool) error {
-	return f.loadContext(context.Background(), mediaURL, contentType, title, startTime, duration, subtitleURL, live)
 }
 
 func (f *fakeCastClient) loadContext(ctx context.Context, mediaURL, contentType, title string, startTime int, duration float64, subtitleURL string, live bool) error {
@@ -299,7 +289,6 @@ type fakeDLNAFactory struct {
 
 	calls       int
 	lastOptions *soapcalls.Options
-	seenOptions []*soapcalls.Options
 }
 
 func (f *fakeDLNAFactory) NewTVPayload(o *soapcalls.Options) (adapters.DLNAPayload, error) {
@@ -328,7 +317,6 @@ func (f *fakeDLNAFactory) NewTVPayload(o *soapcalls.Options) (adapters.DLNAPaylo
 	if o != nil {
 		optCopy := *o
 		f.lastOptions = &optCopy
-		f.seenOptions = append(f.seenOptions, &optCopy)
 	}
 	return p, nil
 }
@@ -492,15 +480,6 @@ func (f *fakeDLNAPayload) MediaURL() string {
 	return f.mediaURL
 }
 
-func (f *fakeDLNAPayload) SetMediaURL(mediaURL string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.mediaURL = mediaURL
-	if f.rawPayload != nil {
-		f.rawPayload.MediaURL = mediaURL
-	}
-}
-
 func (f *fakeDLNAPayload) RawPayload() *soapcalls.TVPayload {
 	if f.rawPayload == nil {
 		f.rawPayload = &soapcalls.TVPayload{MediaURL: f.mediaURL, CallbackURL: "http://" + f.listenAddr + "/cb-token"}
@@ -565,6 +544,16 @@ func (f *fakeServer) StartServing(serverStarted chan<- error) {
 func (f *fakeServer) StartServer(serverStarted chan<- error, media, subtitles any, tvpayload *soapcalls.TVPayload, screen httphandlers.Screen) {
 	f.startServerCalled = true
 	f.lastMedia = media
+	// Mirror the real server's direct-play caption preparation, so a sidecar
+	// type go2tv no longer accepts fails here as it does on a real cast.
+	if !tvpayload.Transcode {
+		preparedURL, prepared, err := httphandlers.PrepareDLNASubtitles(tvpayload.Context(), tvpayload.SubtitlesURL, subtitles, tvpayload.FFmpegPath)
+		if err != nil {
+			serverStarted <- err
+			return
+		}
+		tvpayload.SubtitlesURL, subtitles = preparedURL, prepared
+	}
 	f.lastSubtitles = subtitles
 	f.lastScreen = screen
 	serverStarted <- nil
@@ -3028,7 +3017,7 @@ func TestShutdownSessionStopsDLNABeforeCancelingMonitorContext(t *testing.T) {
 		monitorCancel: cancel,
 	}
 
-	if err := shutdownSession(sess, true); err != nil {
+	if err := shutdownSession(sess); err != nil {
 		t.Fatalf("shutdown session: %v", err)
 	}
 	if payload.actionCount("Stop") != 1 {
@@ -3503,5 +3492,28 @@ func TestSeekBeamingDeltaSurvivesUnconvertibleDuration(t *testing.T) {
 	}
 	if result.ResolvedPositionSeconds < 0 {
 		t.Fatalf("must never resolve to a negative position, got %d", result.ResolvedPositionSeconds)
+	}
+}
+
+func TestPrepareDLNALocalSubtitlesTranscodedSeekKeepsLiteralText(t *testing.T) {
+	tmpDir := t.TempDir()
+	subtitlePath := filepath.Join(tmpDir, "movie.srt")
+	srt := "1\n00:00:40,000 --> 00:00:45,000\nTom & Jerry, a < b --> c\n"
+	if err := os.WriteFile(subtitlePath, []byte(srt), 0o600); err != nil {
+		t.Fatalf("write subtitles: %v", err)
+	}
+	manager := NewManager(nil, nil, nil)
+	defer manager.Close(context.Background())
+
+	selected, err := manager.prepareDLNALocalSubtitles(context.Background(), "", subtitlePath, "", true, "receiver", nil, 30)
+	if err != nil {
+		t.Fatalf("prepare subtitles: %v", err)
+	}
+	got := string(selected.sidecar)
+	if !strings.Contains(got, "Tom & Jerry, a < b --> c") || strings.Contains(got, "&amp;") || strings.Contains(got, "&lt;") || strings.Contains(got, "&gt;") {
+		t.Fatalf("expected literal cue text in SRT, got %q", got)
+	}
+	if !strings.Contains(got, "00:00:10,000 --> 00:00:15,000") {
+		t.Fatalf("expected cue shifted by the seek offset, got %q", got)
 	}
 }
