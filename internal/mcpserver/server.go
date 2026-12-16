@@ -50,6 +50,7 @@ type BeamController interface {
 	PauseBeaming(ctx context.Context, req domain.PlaybackControlRequest) (*domain.PlaybackControlResult, error)
 	SeekBeaming(ctx context.Context, req domain.SeekRequest) (*domain.SeekResult, error)
 	GetBeamingStatus(ctx context.Context, req domain.StatusRequest) (*domain.StatusResult, error)
+	PairAirPlay(ctx context.Context, req domain.PairAirPlayRequest) (*domain.PairAirPlayResult, error)
 }
 
 type Server struct {
@@ -421,6 +422,8 @@ func (s requestHandler) handleToolCall(ctx context.Context, id json.RawMessage, 
 		return s.handleSeekBeamingCall(ctx, id, params.Arguments)
 	case "get_beaming_status":
 		return s.handleGetBeamingStatusCall(ctx, id, params.Arguments)
+	case "pair_airplay":
+		return s.handlePairAirPlayCall(ctx, id, params.Arguments)
 	default:
 		s.logCall(params.Name, "", "", startedAt, "TOOL_NOT_FOUND")
 		return s.send(response{
@@ -622,6 +625,57 @@ func (s requestHandler) handleBeamMediaCall(ctx context.Context, id json.RawMess
 					Text: fmt.Sprintf("Beam started on device %s (session %s).", result.DeviceID, result.SessionID),
 				},
 			},
+			StructuredContent: result,
+		},
+	})
+}
+
+func (s requestHandler) handlePairAirPlayCall(ctx context.Context, id json.RawMessage, rawArgs json.RawMessage) error {
+	startedAt := time.Now()
+
+	if s.beamController == nil {
+		return s.sendToolInternalError("pair_airplay", "", "", startedAt, id, "beam controller is not configured")
+	}
+
+	var args struct {
+		TargetDevice string  `json:"target_device"`
+		PIN          *string `json:"pin,omitempty"`
+	}
+	if err := decodeStrict(rawArgs, &args); err != nil {
+		return s.sendInvalidParams("pair_airplay", "", "", startedAt, id)
+	}
+	targetDevice := strings.TrimSpace(args.TargetDevice)
+	if targetDevice == "" {
+		return s.sendInvalidParams("pair_airplay", "", "", startedAt, id)
+	}
+	pin := ""
+	if args.PIN != nil {
+		// Passwords may contain spaces; only line endings are noise.
+		pin = strings.TrimRight(*args.PIN, "\r\n")
+		if strings.TrimSpace(pin) == "" {
+			return s.sendInvalidParams("pair_airplay", targetDevice, "", startedAt, id)
+		}
+	}
+
+	result, err := s.beamController.PairAirPlay(ctx, domain.PairAirPlayRequest{
+		TargetDevice: targetDevice,
+		PIN:          pin,
+	})
+	if err != nil {
+		s.logCall("pair_airplay", targetDevice, "", startedAt, toolErrorCode(err))
+		return s.send(response{
+			JSONRPC: "2.0",
+			ID:      id,
+			Result:  toolErrorResultFromError(err),
+		})
+	}
+	s.logCall("pair_airplay", result.DeviceID, "", startedAt, "")
+
+	return s.send(response{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result: toolCallResult{
+			Content:           []toolContent{{Type: "text", Text: result.Message}},
 			StructuredContent: result,
 		},
 	})
@@ -1279,7 +1333,7 @@ func staticTools() []tool {
 	return []tool{
 		{
 			Name:        "list_local_hardware",
-			Description: "Discover Chromecast, Smart TVs, and DLNA/UPnP media renderers on the local network. Always call this first to find available 'target_device' IDs or names before attempting to cast media.",
+			Description: "Discover Chromecast, Smart TVs, DLNA/UPnP media renderers and AirPlay receivers (Apple TV, AirPlay TVs, HomePod and other AirPlay speakers) on the local network. Always call this first to find available 'target_device' IDs or names before attempting to cast media.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1322,7 +1376,8 @@ func staticTools() []tool {
 		},
 		{
 			Name: "beam_media",
-			Description: "Cast or stream media (video, audio, etc.) to a selected local Smart TV, Chromecast, or UPnP/DLNA device. " +
+			Description: "Cast or stream media (video, audio, etc.) to a selected local Smart TV, Chromecast, UPnP/DLNA device or AirPlay receiver. " +
+				"AirPlay receivers that need pairing (such as Apple TV) fail with AIRPLAY_PAIRING_REQUIRED until pair_airplay has paired them once; AirPlay speakers play audio only. " +
 				"You must provide a valid target_device ID or name. Local .torrent files and magnet URIs are supported; torrents with multiple supported media files require an explicit torrent_file_index from inspect_torrent. Torrent metadata retrieval has a 60-second timeout; subsequent media preparation and device startup can take additional time. " +
 				"Returns a session_id accepted by the other beaming tools. Sessions live only in this server process: they are lost if it restarts, " +
 				"and are reclaimed automatically after about 10 minutes idle or stalled, 90 minutes paused, or 24 hours in total. " +
@@ -1446,6 +1501,28 @@ func staticTools() []tool {
 				},
 				"required":             []string{"mode", "value"},
 				"minProperties":        3,
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name: "pair_airplay",
+			Description: "Pair with an AirPlay receiver that requires it (beam_media returns AIRPLAY_PAIRING_REQUIRED), such as an Apple TV. " +
+				"Pairing takes two calls: first call with only target_device; the receiver then shows a 4-digit PIN on screen (status pin_required) or asks for its AirPlay password (status password_required). " +
+				"Ask the user for it, then call again with the same target_device and pin. A wrong PIN makes the receiver show a new one. " +
+				"Pairing is needed once per receiver; it is saved and shared with go2tv.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"target_device": map[string]any{
+						"type":        "string",
+						"description": "The AirPlay receiver ID or exact name from 'list_local_hardware'.",
+					},
+					"pin": map[string]any{
+						"type":        "string",
+						"description": "Omit to start pairing. Then: the PIN the receiver shows, or its AirPlay password for password-protected receivers.",
+					},
+				},
+				"required":             []string{"target_device"},
 				"additionalProperties": false,
 			},
 		},

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"go2tv.app/go2tv/v2/devices"
+	"go2tv.app/mcp-beam/internal/domain"
 )
 
 type fakeAdapter struct {
@@ -293,4 +294,49 @@ func TestRefresh_WaitsForFreshScanWithinTimeout(t *testing.T) {
 	if got := adapter.refreshCalls.Load(); got != 2 {
 		t.Fatalf("expected 2 refresh calls, got %d", got)
 	}
+}
+
+func TestListLocalHardware_AirPlayReceiversAndSpeakers(t *testing.T) {
+	origReachable := isReachableAddress
+	t.Cleanup(func() { isReachableAddress = origReachable })
+	isReachableAddress = func(string, time.Duration) bool { return true }
+
+	adapter := &fakeAdapter{
+		loadAllDevices: func() ([]devices.Device, error) {
+			return []devices.Device{
+				{Name: "Kitchen HomePod", Addr: "http://192.168.1.41:7000", Type: devices.DeviceTypeAirPlay, IsAudioOnly: true},
+				{Name: "Living Room Apple TV", Addr: "http://192.168.1.40:7000", Type: devices.DeviceTypeAirPlay},
+				{Name: "Bedroom TV", Addr: "http://192.168.1.10:1400/desc.xml", Type: "DLNA"},
+			}, nil
+		},
+	}
+	got, err := NewService(adapter, context.Background()).ListLocalHardware(context.Background(), 2500, true)
+	if err != nil {
+		t.Fatalf("list local hardware: %v", err)
+	}
+	if len(got) != 3 || got[0].Protocol != "dlna" || got[1].Protocol != "airplay" || got[2].Protocol != "airplay" {
+		t.Fatalf("expected dlna then airplay devices, got %+v", got)
+	}
+	tv, speaker := got[2], got[1]
+	if tv.Name != "Living Room Apple TV" || speaker.Name != "Kitchen HomePod" {
+		t.Fatalf("unexpected airplay order: %q, %q", speaker.Name, tv.Name)
+	}
+	if !tv.Capabilities.SupportsHLSM3U8URL || speaker.Capabilities.SupportsHLSM3U8URL {
+		t.Fatalf("HLS support: tv=%v speaker=%v", tv.Capabilities.SupportsHLSM3U8URL, speaker.Capabilities.SupportsHLSM3U8URL)
+	}
+	if !hasLimitation(speaker.Capabilities.Limitations, "AIRPLAY_SPEAKER_AUDIO_ONLY") || hasLimitation(tv.Capabilities.Limitations, "AIRPLAY_SPEAKER_AUDIO_ONLY") {
+		t.Fatalf("speaker limitation misplaced: tv=%+v speaker=%+v", tv.Capabilities.Limitations, speaker.Capabilities.Limitations)
+	}
+	if tv.ID == speaker.ID || stableID("airplay", "http://192.168.1.40:7000") != tv.ID {
+		t.Fatalf("unexpected airplay IDs %q %q", tv.ID, speaker.ID)
+	}
+}
+
+func hasLimitation(list []domain.Limitation, code string) bool {
+	for _, l := range list {
+		if l.Code == code {
+			return true
+		}
+	}
+	return false
 }

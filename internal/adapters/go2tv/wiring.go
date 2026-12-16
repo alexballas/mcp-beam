@@ -2,7 +2,12 @@ package go2tv
 
 import (
 	"context"
+	"sync"
 
+	"go2tv.app/go2tv/v2/airplay"
+	"go2tv.app/go2tv/v2/airplaycast"
+	"go2tv.app/go2tv/v2/airplaycreds"
+	"go2tv.app/go2tv/v2/airplaymedia"
 	"go2tv.app/go2tv/v2/castprotocol"
 	"go2tv.app/go2tv/v2/devices"
 	"go2tv.app/go2tv/v2/soapcalls"
@@ -14,6 +19,7 @@ type Bundle struct {
 	Discovery   adapters.Discovery
 	CastFactory adapters.CastFactory
 	DLNAFactory adapters.DLNAFactory
+	AirPlay     adapters.AirPlay
 }
 
 func NewBundle() Bundle {
@@ -21,6 +27,7 @@ func NewBundle() Bundle {
 		Discovery:   DiscoveryAdapter{},
 		CastFactory: CastFactory{},
 		DLNAFactory: DLNAFactory{},
+		AirPlay:     &AirPlayAdapter{},
 	}
 }
 
@@ -162,8 +169,45 @@ func (d *DLNAPayloadAdapter) RawPayload() *soapcalls.TVPayload {
 	return d.payload
 }
 
+// AirPlayAdapter serves AirPlay through go2tv's airplaycast and airplaymedia
+// packages. Pairings live in go2tv's credential file, so a receiver paired
+// in go2tv (GUI, CLI or server mode) also works here, and the reverse.
+type AirPlayAdapter struct {
+	storeOnce sync.Once
+	store     airplaycreds.Store
+}
+
+func (*AirPlayAdapter) Receiver(addr string) (airplay.ReceiverInfo, bool) {
+	return devices.AirPlayReceiver(addr)
+}
+
+func (*AirPlayAdapter) NewClient(cfg airplaycast.Config) adapters.AirPlayClient {
+	return airplaycast.New(cfg)
+}
+
+func (*AirPlayAdapter) Pair(ctx context.Context, cfg airplaycast.PairConfig) (airplaycreds.Record, error) {
+	return airplaycast.Pair(ctx, cfg)
+}
+
+func (*AirPlayAdapter) Prepare(ctx context.Context, req airplaymedia.Request) (*airplaymedia.Prepared, error) {
+	return airplaymedia.Prepare(ctx, req)
+}
+
+func (a *AirPlayAdapter) Store() airplaycreds.Store {
+	a.storeOnce.Do(func() {
+		path, err := airplaycreds.DefaultPath()
+		if err != nil {
+			return
+		}
+		a.store = airplaycreds.NewFileStore(path)
+	})
+	return a.store
+}
+
 var (
-	_ adapters.Discovery   = DiscoveryAdapter{}
-	_ adapters.CastFactory = CastFactory{}
-	_ adapters.DLNAFactory = DLNAFactory{}
+	_ adapters.AirPlay       = (*AirPlayAdapter)(nil)
+	_ adapters.AirPlayClient = (*airplaycast.Client)(nil)
+	_ adapters.Discovery     = DiscoveryAdapter{}
+	_ adapters.CastFactory   = CastFactory{}
+	_ adapters.DLNAFactory   = DLNAFactory{}
 )
