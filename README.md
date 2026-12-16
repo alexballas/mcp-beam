@@ -9,13 +9,14 @@
 
 ![mcp-beam demo](./assets/demo.png)
 
-`mcp-beam` is a MCP server (`stdio` transport) for casting local files, media URLs, and torrents to Chromecast and DLNA/UPnP devices on your LAN. It speaks both the `2026-07-28` and `2024-11-05` protocol revisions.
+`mcp-beam` is a MCP server (`stdio` transport) for casting local files, media URLs, and torrents to Chromecast, DLNA/UPnP and AirPlay devices on your LAN. It speaks both the `2026-07-28` and `2024-11-05` protocol revisions.
 
-It exposes eight tools:
+It exposes nine tools:
 
 - `list_local_hardware`
 - `inspect_torrent`
 - `beam_media`
+- `pair_airplay`
 - `get_beaming_status`
 - `play_beaming`
 - `pause_beaming`
@@ -24,7 +25,8 @@ It exposes eight tools:
 
 ## Highlights
 
-- One server for both Chromecast and DLNA/UPnP workflows.
+- One server for Chromecast, DLNA/UPnP and AirPlay (Apple TV, AirPlay TVs, Macs, HomePod and other AirPlay 2 speakers).
+- AirPlay pairing shared with go2tv: a receiver paired once in either works in both.
 - Stable device IDs for reliable follow-up calls.
 - Protocol-aware direct play and transcoding decisions.
 - Local `.torrent` and magnet sources with explicit file selection and download progress.
@@ -100,7 +102,7 @@ go run go2tv.app/mcp-beam@latest --self-test
 
 1. Call `list_local_hardware` and pick a device `id`.
 2. For torrent sources, call `inspect_torrent` and choose a file index when the torrent contains multiple supported media files.
-3. Call `beam_media` with `source` and `target_device`.
+3. Call `beam_media` with `source` and `target_device`. If an AirPlay receiver answers `AIRPLAY_PAIRING_REQUIRED`, call `pair_airplay` twice (start, then the PIN shown on screen) and retry.
 4. Call `get_beaming_status`, `play_beaming`, `pause_beaming`, or `seek_beaming` as needed.
 5. Call `stop_beaming` when done.
 
@@ -363,7 +365,7 @@ The `session_id` returned by `beam_media` is the explicit handle the stateless m
 
 ### `list_local_hardware`
 
-Discover Chromecast and DLNA/UPnP renderers on the local network.
+Discover Chromecast, DLNA/UPnP renderers and AirPlay receivers on the local network.
 
 Arguments:
 - `timeout_ms` (optional integer, minimum `100`, default `5000`)
@@ -389,7 +391,7 @@ On success, `structuredContent` includes:
 - `type`
 - `address`
 - `is_audio_only`
-- `protocol` (`chromecast` or `dlna`)
+- `protocol` (`chromecast`, `dlna` or `airplay`)
 - `capabilities.supports_file_source`
 - `capabilities.supports_url_source`
 - `capabilities.supports_hls_m3u8_url`
@@ -480,10 +482,53 @@ Protocol notes:
 - DLNA supports local files and URL sources with direct-first then proxy fallback behavior.
 - DLNA `.m3u8` URLs are rejected with structured limitation details.
 - Some DLNA renderers inspect a file before they acknowledge Play, so DLNA startup can wait up to 55 seconds for playback to begin.
+- AirPlay video receivers (Apple TV, AirPlay TVs, Macs) support local files, URL sources, torrents and direct `.m3u8` HLS URLs. Media they cannot play as-is is remuxed or transcoded to HLS with go2tv's AirPlay rules; if the receiver still refuses it, mcp-beam retries once transcoded (or tone-mapped to SDR for HDR), unless `transcode=never`.
+- AirPlay speakers (`is_audio_only`, limitation `AIRPLAY_SPEAKER_AUDIO_ONLY`) play audio only: mcp-beam decodes it with FFmpeg and streams it. Video files and images are rejected; subtitles and `transcode` are ignored.
+- Some AirPlay receivers need a one-time pairing (`AIRPLAY_PAIRING_REQUIRED`, see `pair_airplay`). A Mac may also show an accept prompt for each new connection; `beam_media` waits for it (up to about 100 seconds) and reports a warning when it appeared.
+- AirPlay subtitles are a WebVTT track inside HLS (`auto`, `receiver`) or burned in (`burn`).
 - When `subtitles_path` is omitted for local files, mcp-beam auto-detects sidecar subtitles using the same basename in this order: `.srt`, `.vtt`, `.ass`, then `.ssa`. An explicit `embedded_subtitle_track` selects that track instead of searching for sidecars.
 - `subtitle_mode=auto` chooses a compatible subtitle rendering path. `receiver` sends subtitles separately to the device and cannot render embedded bitmap tracks. `burn` renders subtitles into the video and implies transcoding; `off` disables subtitles.
 - `embedded_subtitle_track` selects a local embedded track; an explicit `subtitles_path` takes precedence.
 - Torrent metadata retrieval requires available peers and has a 60-second timeout. Media preparation and device startup can take additional time. Torrent downloads remain active during pause and seek. Session resources and private torrent cache are released on stop, replacement, expiry, or server shutdown.
+
+### `pair_airplay`
+
+Pair with an AirPlay receiver that requires it, such as an Apple TV. Pairing takes two calls and is needed once per receiver. Credentials are saved in go2tv's pairing file (`<user config dir>/go2tv/airplay-pairings.json`), so receivers paired in the go2tv app, CLI or server mode work here too, and the reverse.
+
+Arguments:
+- `target_device` (required string): AirPlay device `id` or exact name.
+- `pin` (optional string): omit to start pairing; then the PIN the receiver shows, or its AirPlay password for password-protected receivers.
+
+Start pairing; the receiver shows a 4-digit PIN:
+
+```json
+{
+  "name": "pair_airplay",
+  "arguments": {
+    "target_device": "dev_1234abcd"
+  }
+}
+```
+
+Finish with the PIN:
+
+```json
+{
+  "name": "pair_airplay",
+  "arguments": {
+    "target_device": "dev_1234abcd",
+    "pin": "4821"
+  }
+}
+```
+
+On success, `structuredContent` includes `ok`, `device_id`, `device_name`, `message` and `status`:
+- `pin_required`: the receiver shows a PIN; call again with it.
+- `password_required`: the receiver wants its AirPlay password; call again with it as `pin`.
+- `waiting_accept`: the receiver has not answered yet (a Mac may ask its user to accept); accept it, then start again.
+- `paired`: done; retry `beam_media`.
+
+A wrong PIN returns `AIRPLAY_WRONG_PIN` and the receiver shows a new PIN: call again with it. After three wrong PINs, or after five minutes, pairing ends and must be started again.
 
 ### `get_beaming_status`
 
@@ -663,6 +708,7 @@ Behavior summary:
 - Chromecast URL sources: direct stream by default.
 - DLNA local files: transcode only with `always` for video sources.
 - DLNA URL sources: direct-first then proxy fallback; transcode forced only with `always` for video.
+- AirPlay: plays compatible media directly, remuxes to HLS when only the container is incompatible, and transcodes only when codecs require it; `always` forces a transcode; `never` returns `TRANSCODE_REQUIRED` for media that would need one. Seeks inside what a remux/transcode produced are native; seeks beyond it restart the job at the target.
 
 Edge cases:
 - Invalid `transcode` values return JSON-RPC `-32602` (`invalid params`).
@@ -706,6 +752,11 @@ Common tool error codes:
 - `SEEK_MODE_INVALID`
 - `SEEK_POSITION_INVALID`
 - `SEEK_DURATION_UNKNOWN`
+- `SEEK_UNSUPPORTED` (AirPlay live streams and unseekable media)
+- `AIRPLAY_PAIRING_REQUIRED` (run `pair_airplay`)
+- `AIRPLAY_PAIRING_NOT_STARTED`, `AIRPLAY_WRONG_PIN`, `AIRPLAY_PAIRING_TIMEOUT`, `AIRPLAY_PAIRING_BACKOFF`, `AIRPLAY_PAIRING_BUSY`, `AIRPLAY_PAIRING_REJECTED`
+- `AIRPLAY_NOT_ACCEPTED` (the receiver's accept prompt was declined or not answered)
+- `AIRPLAY_ACCESS_UNSUPPORTED` (receiver limited to the current user or home members)
 - `PROTOCOL_ERROR`
 - `INTERNAL_ERROR`
 
@@ -755,11 +806,14 @@ MCP Host (MCP client)
         v
   mcp-beam (single process)
   - internal/mcpserver   (server/discover, initialize, tools/list, tools/call)
-  - internal/discovery   (unified DLNA + Chromecast discovery)
+  - internal/discovery   (unified DLNA + Chromecast + AirPlay discovery)
   - internal/beam        (session manager + lifecycle + cleanup)
         |
         +--> go2tv castprotocol    (Chromecast control)
         +--> go2tv soapcalls       (DLNA control)
+        +--> go2tv airplaycast     (AirPlay control, pairing)
+        +--> go2tv airplaymedia    (AirPlay direct/remux/transcode decisions)
+        +--> go2tv airplaycreds    (pairings shared with go2tv)
         +--> go2tv httphandlers    (temporary HTTP media serving)
         +--> go2tv utils           (MIME/transcode/url helpers)
 ```
@@ -788,6 +842,7 @@ Session lifecycle defaults:
 State sources:
 - Chromecast via status polling (`GetStatus`)
 - DLNA hybrid monitoring (callbacks + polling fallback)
+- AirPlay via receiver status (`GetStatus`); a session the receiver closed reports `stopped`
 
 ## Troubleshooting
 
@@ -809,7 +864,11 @@ Common issues:
 - `DEVICE_NOT_FOUND`: run `list_local_hardware` and reuse returned `id`.
 - `DEVICE_UNREACHABLE`: verify the target is powered on and reachable.
 - `UNSUPPORTED_URL_PATTERN`: source must be routable `http`/`https`; for local loopback testing only, set `MCP_BEAM_ALLOW_LOOPBACK_URLS=true`.
-- `UNSUPPORTED_SOURCE_FOR_PROTOCOL`: target Chromecast for `.m3u8`.
+- `UNSUPPORTED_SOURCE_FOR_PROTOCOL`: target Chromecast or an AirPlay video receiver for `.m3u8`.
+- `AIRPLAY_PAIRING_REQUIRED`: call `pair_airplay` without `pin`, read the PIN on the receiver, call it again with `pin`, then retry.
+- `AIRPLAY_NOT_ACCEPTED`: accept the AirPlay request on the receiver (Macs ask), then retry. To skip the prompt, allow AirPlay from everyone on the same network in the Mac's AirPlay Receiver settings.
+- AirPlay `PROTOCOL_ERROR` saying the receiver could not fetch the media: the receiver cannot reach this computer's media server; check the firewall for inbound TCP from the receiver.
+- AirPlay speakers that never start (for example non-Apple speakers using PTP timing): allow UDP 319 and 320, and install FFmpeg, which speaker playback always needs.
 - `PROTOCOL_ERROR` with bind policy: use a concrete LAN bind address; set `MCP_BEAM_ALLOW_WILDCARD_BIND=true` only in controlled environments.
 - `invalid params`: remove unknown fields and match exact argument names/types. Torrent and embedded subtitle indices must be nonnegative; inspection timeout must be between `1000` and `120000` milliseconds.
 - `TORRENT_FILE_REQUIRED`: inspect `details.files` or call `inspect_torrent`, then pass the desired index as `torrent_file_index`.
@@ -831,6 +890,8 @@ Startup issues:
 ## Development
 
 The Go2TV revision pinned in `go.mod` includes the public `torrentstream`, `mediasource`, and `castsubtitles` packages and synchronized DLNA control and stream APIs. Builds use the published dependency without a local Go2TV checkout. The minimum Go version is 1.27, matching the upstream module.
+
+AirPlay support needs the public `airplaycast`, `airplaymedia` and `airplaycreds` packages, which are not in a tagged Go2TV release yet, so `go.mod` pins a Go2TV `devel` commit. Replace it with the first release that includes them.
 
 To develop against a local Go2TV checkout, use a separate Go workspace and point `GOWORK` at it when building. Keep temporary checkout paths out of `go.mod`.
 

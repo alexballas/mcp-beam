@@ -94,6 +94,7 @@ type Manager struct {
 	discovery              deviceLister
 	castFactory            adapters.CastFactory
 	dlnaFactory            adapters.DLNAFactory
+	airplay                adapters.AirPlay
 	serverFactory          streamServerFactory
 	lookPath               func(file string) (string, error)
 	listenAddressForDevice func(deviceAddress string) (string, error)
@@ -122,6 +123,12 @@ type Manager struct {
 	dlnaPlayStartTimeout        time.Duration
 	chromecastLoadDeadlineGrace time.Duration
 	chromecastStatusPollEvery   time.Duration
+	airplayPrepareTimeout       time.Duration
+	airplayStartTimeout         time.Duration
+
+	pairMu    sync.Mutex
+	pairings  map[string]*airplayPairing
+	pairClose bool
 
 	cleanupLoopCancel context.CancelFunc
 	cleanupLoopDone   chan struct{}
@@ -147,21 +154,23 @@ type session struct {
 
 	mediaDuration float64
 
-	castClient   adapters.CastClient
-	dlnaPayload  adapters.DLNAPayload
-	httpServer   streamServer
-	sourceCloser io.Closer
-	castSeekPlan *chromecastTranscodeSeek
-	dlnaSeekPlan *dlnaSubtitleSeek
-	torrent      *torrentPlayback
-	loadCancel   context.CancelFunc
-	seekOffset   int
-	timelineMu   sync.RWMutex
-	playbackMu   sync.Mutex
-	closed       bool
-	seekCancelMu sync.Mutex
-	seekCancel   context.CancelFunc
-	seekClosing  bool
+	castClient    adapters.CastClient
+	dlnaPayload   adapters.DLNAPayload
+	airplayClient adapters.AirPlayClient
+	airplay       *airplayPlayback
+	httpServer    streamServer
+	sourceCloser  io.Closer
+	castSeekPlan  *chromecastTranscodeSeek
+	dlnaSeekPlan  *dlnaSubtitleSeek
+	torrent       *torrentPlayback
+	loadCancel    context.CancelFunc
+	seekOffset    int
+	timelineMu    sync.RWMutex
+	playbackMu    sync.Mutex
+	closed        bool
+	seekCancelMu  sync.Mutex
+	seekCancel    context.CancelFunc
+	seekClosing   bool
 
 	monitorCancel context.CancelFunc
 	monitorDone   chan struct{}
@@ -225,7 +234,7 @@ type preparedDLNA struct {
 	dlnaSeekPlan  *dlnaSubtitleSeek
 }
 
-func NewManager(discovery deviceLister, castFactory adapters.CastFactory, dlnaFactory adapters.DLNAFactory) *Manager {
+func NewManager(discovery deviceLister, castFactory adapters.CastFactory, dlnaFactory adapters.DLNAFactory, opts ...Option) *Manager {
 	cleanupCtx, cleanupCancel := context.WithCancel(context.Background())
 	torrentCtx, torrentCancel := context.WithCancel(context.Background())
 	allowedPathPrefixes := parseAllowedPathPrefixes(os.Getenv("MCP_BEAM_ALLOWED_PATH_PREFIXES"))
@@ -256,10 +265,18 @@ func NewManager(discovery deviceLister, castFactory adapters.CastFactory, dlnaFa
 		dlnaPlayStartTimeout:        defaultDLNAPlayStartTimeout,
 		chromecastLoadDeadlineGrace: defaultChromecastLoadDeadlineGrace,
 		chromecastStatusPollEvery:   defaultChromecastStatusPollEvery,
+		airplayPrepareTimeout:       defaultAirPlayPrepareTimeout,
+		airplayStartTimeout:         defaultAirPlayStartTimeout,
+		pairings:                    map[string]*airplayPairing{},
 		cleanupLoopCancel:           cleanupCancel,
 		cleanupLoopDone:             make(chan struct{}),
 		sessionsByID:                map[string]*session{},
 		sessionByDeviceID:           map[string]string{},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(manager)
+		}
 	}
 	go manager.runCleanupLoop(cleanupCtx)
 	return manager
@@ -337,6 +354,8 @@ func (m *Manager) BeamMedia(ctx context.Context, req domain.BeamRequest) (*domai
 		result, err = m.beamChromecast(ctx, req, device, mode, torrent)
 	case "dlna":
 		result, err = m.beamDLNA(ctx, req, device, mode, torrent)
+	case protocolAirPlay:
+		result, err = m.beamAirPlay(ctx, req, device, mode, torrent)
 	default:
 		return nil, unsupportedProtocolError(device.Protocol)
 	}
@@ -467,6 +486,8 @@ func (m *Manager) playSession(ctx context.Context, sess *session) error {
 		}); err != nil {
 			return toolError("PROTOCOL_ERROR", fmt.Sprintf("failed to resume DLNA playback: %v", err))
 		}
+	case protocolAirPlay:
+		return m.playAirPlay(ctx, sess, false)
 	default:
 		return unsupportedProtocolError(sess.Protocol)
 	}
@@ -493,6 +514,8 @@ func (m *Manager) pauseSession(ctx context.Context, sess *session) error {
 		}); err != nil {
 			return toolError("PROTOCOL_ERROR", fmt.Sprintf("failed to pause DLNA playback: %v", err))
 		}
+	case protocolAirPlay:
+		return m.playAirPlay(ctx, sess, true)
 	default:
 		return unsupportedProtocolError(sess.Protocol)
 	}
@@ -598,6 +621,13 @@ func (m *Manager) SeekBeaming(ctx context.Context, req domain.SeekRequest) (*dom
 		sess.stateMu.Lock()
 		sess.recordObservationLocked("playing", reltime, observedAt)
 		sess.stateMu.Unlock()
+	case protocolAirPlay:
+		if err := m.seekAirPlay(ctx, sess, resolvedSeconds); err != nil {
+			return nil, err
+		}
+		sess.stateMu.Lock()
+		sess.recordObservationLocked("playing", strconv.Itoa(resolvedSeconds), m.now())
+		sess.stateMu.Unlock()
 	default:
 		return nil, unsupportedProtocolError(sess.Protocol)
 	}
@@ -694,6 +724,12 @@ func (m *Manager) GetBeamingStatus(ctx context.Context, req domain.StatusRequest
 			positionText = strings.TrimSpace(positionInfo[1])
 		}
 		sess.recordDLNAState(result.State, positionText, false, m.now())
+	case protocolAirPlay:
+		// AirPlay positions are mapped onto the source timeline already.
+		if err := m.applyAirPlayStatus(ctx, sess, result); err != nil {
+			return nil, err
+		}
+		return result, nil
 	default:
 		return nil, unsupportedProtocolError(sess.Protocol)
 	}
@@ -1723,6 +1759,12 @@ func (m *Manager) sessionDurationSeconds(ctx context.Context, sess *session) (fl
 		}
 		_, duration := sess.sourceTimeline(0, float64(durationSeconds))
 		return duration, nil
+	case protocolAirPlay:
+		tl, err := m.readAirPlayTimeline(ctx, sess)
+		if err != nil {
+			return 0, err
+		}
+		return tl.duration, nil
 	default:
 		return 0, unsupportedProtocolError(sess.Protocol)
 	}
@@ -1791,6 +1833,12 @@ func (m *Manager) sessionPositionSeconds(ctx context.Context, sess *session) (in
 		}
 		originalPosition, originalDuration := sess.sourceTimeline(float64(current), duration)
 		return int(math.Round(originalPosition)), originalDuration, nil
+	case protocolAirPlay:
+		tl, err := m.readAirPlayTimeline(ctx, sess)
+		if err != nil {
+			return 0, 0, err
+		}
+		return max(int(math.Round(tl.position)), 0), tl.duration, nil
 	default:
 		return 0, 0, unsupportedProtocolError(sess.Protocol)
 	}
@@ -1927,6 +1975,8 @@ func (m *Manager) observeSession(sess *session, observedAt time.Time) {
 		sess.stateMu.Unlock()
 	case "dlna":
 		// DLNA state is fed by the dedicated polling+callback monitor.
+	case protocolAirPlay:
+		m.observeAirPlay(sess, observedAt)
 	default:
 		return
 	}
@@ -2036,6 +2086,7 @@ func (m *Manager) Close(ctx context.Context) error {
 		if m.cleanupLoopCancel != nil {
 			m.cleanupLoopCancel()
 		}
+		m.cancelPairings()
 
 		if m.cleanupLoopDone != nil {
 			select {
@@ -2133,6 +2184,9 @@ func shutdownSessionWithReport(sess *session) sessionShutdownReport {
 			} else if warning != "" {
 				report.cleanupWarnings = append(report.cleanupWarnings, warning)
 			}
+		}
+		if sess.airplayClient != nil || sess.airplay != nil {
+			shutdownAirPlay(sess, &report)
 		}
 		if sess.monitorCancel != nil {
 			sess.monitorCancel()
@@ -2526,11 +2580,11 @@ func unsupportedProtocolError(protocol string) *domain.ToolError {
 		Limitations: []domain.Limitation{
 			{
 				Code:    "PROTOCOL_UNSUPPORTED",
-				Message: "Only Chromecast and DLNA/UPnP device protocols are supported in v1.",
+				Message: "Only Chromecast, DLNA/UPnP and AirPlay device protocols are supported.",
 			},
 		},
 		SuggestedFixes: []string{
-			"Run list_local_hardware and choose a Chromecast or DLNA/UPnP target.",
+			"Run list_local_hardware and choose a Chromecast, DLNA/UPnP or AirPlay target.",
 		},
 		Details: map[string]any{
 			"protocol": p,
@@ -2578,13 +2632,13 @@ func loopbackURLBlockedError(host string) *domain.ToolError {
 func dlnaHLSUnsupportedError() *domain.ToolError {
 	return &domain.ToolError{
 		Code:    "UNSUPPORTED_SOURCE_FOR_PROTOCOL",
-		Message: "HLS .m3u8 URLs are Chromecast-only by default in v1",
+		Message: "HLS .m3u8 URLs are not supported on DLNA targets",
 		Limitations: []domain.Limitation{{
 			Code:    "HLS_M3U8_URL_UNSUPPORTED",
-			Message: "DLNA rendering path does not support .m3u8 URLs in v1.",
+			Message: "DLNA rendering path does not support .m3u8 URLs.",
 		}},
 		SuggestedFixes: []string{
-			"Use a Chromecast target for .m3u8 URLs.",
+			"Use a Chromecast or AirPlay video target for .m3u8 URLs.",
 			"Use a non-HLS URL or local file for DLNA targets.",
 		},
 		Details: map[string]any{

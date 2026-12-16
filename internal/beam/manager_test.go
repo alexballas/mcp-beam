@@ -2903,7 +2903,7 @@ func TestBeamMediaUnsupportedProtocolHasActionableLimitation(t *testing.T) {
 		ID:       "dev_unsupported_protocol",
 		Name:     "Unknown Protocol TV",
 		Address:  "http://127.0.0.1:8009",
-		Protocol: "airplay",
+		Protocol: "miracast",
 	}}}
 	manager := NewManager(discovery, &fakeCastFactory{client: &fakeCastClient{}}, nil)
 	defer manager.Close(context.Background())

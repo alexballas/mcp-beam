@@ -2,7 +2,7 @@ module go2tv.app/mcp-beam
 
 go 1.27.0
 
-require go2tv.app/go2tv/v2 v2.10.1
+require go2tv.app/go2tv/v2 v2.8.1-0.20261216073828-331bbbe59832
 
 require (
 	github.com/RoaringBitmap/roaring/v2 v2.33.1 // indirect
@@ -98,6 +98,7 @@ require (
 	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 	gopkg.in/ini.v1 v1.68.0 // indirect
+	howett.net/plist v1.0.1 // indirect
 	lukechampine.com/blake3 v1.5.3 // indirect
 	modernc.org/libc v1.83.0 // indirect
 	modernc.org/mathutil v1.7.1 // indirect

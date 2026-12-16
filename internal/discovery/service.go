@@ -191,7 +191,7 @@ func normalizeDevices(discovered []devices.Device) []domain.Device {
 			Address:      address,
 			IsAudioOnly:  raw.IsAudioOnly,
 			Protocol:     protocol,
-			Capabilities: capabilitiesForProtocol(protocol),
+			Capabilities: capabilitiesFor(protocol, raw.IsAudioOnly),
 		})
 	}
 
@@ -231,8 +231,10 @@ func protocolRank(protocol string) int {
 		return 0
 	case "chromecast":
 		return 1
-	default:
+	case "airplay":
 		return 2
+	default:
+		return 3
 	}
 }
 
@@ -274,7 +276,22 @@ func normalizeProtocol(kind string) string {
 	if strings.Contains(lower, "dlna") {
 		return "dlna"
 	}
+	if strings.Contains(lower, "airplay") {
+		return "airplay"
+	}
 	return lower
+}
+
+func capabilitiesFor(protocol string, audioOnly bool) domain.Capabilities {
+	caps := capabilitiesForProtocol(protocol)
+	if protocol == "airplay" && audioOnly {
+		caps.SupportsHLSM3U8URL = false
+		caps.Limitations = append(caps.Limitations, domain.Limitation{
+			Code:    "AIRPLAY_SPEAKER_AUDIO_ONLY",
+			Message: "AirPlay speaker: plays audio only; mcp-beam decodes it with ffmpeg. Video files, images and HLS URLs are rejected.",
+		})
+	}
+	return caps
 }
 
 func capabilitiesForProtocol(protocol string) domain.Capabilities {
@@ -291,7 +308,13 @@ func capabilitiesForProtocol(protocol string) domain.Capabilities {
 		caps.SupportsHLSM3U8URL = false
 		caps.Limitations = append(caps.Limitations, domain.Limitation{
 			Code:    "HLS_M3U8_URL_UNSUPPORTED",
-			Message: "HLS .m3u8 URLs are Chromecast-only by default in v1.",
+			Message: "HLS .m3u8 URLs are supported on Chromecast and AirPlay video receivers only.",
+		})
+	case "airplay":
+		caps.SupportsHLSM3U8URL = true
+		caps.Limitations = append(caps.Limitations, domain.Limitation{
+			Code:    "AIRPLAY_PAIRING_MAY_BE_REQUIRED",
+			Message: "Some AirPlay receivers (such as Apple TV) need a one-time PIN pairing: if beam_media returns AIRPLAY_PAIRING_REQUIRED, run pair_airplay. Pairings are shared with go2tv.",
 		})
 	default:
 		caps.SupportsHLSM3U8URL = false

@@ -53,6 +53,9 @@ type fakeBeamController struct {
 	inspectReq    domain.InspectTorrentRequest
 	inspectResult *domain.InspectTorrentResult
 	inspectErr    error
+	pairReq       domain.PairAirPlayRequest
+	pairResult    *domain.PairAirPlayResult
+	pairErr       error
 }
 
 func (f *fakeBeamController) InspectTorrent(ctx context.Context, req domain.InspectTorrentRequest) (*domain.InspectTorrentResult, error) {
@@ -110,6 +113,13 @@ func (f *fakeBeamController) GetBeamingStatus(ctx context.Context, req domain.St
 	return f.statusResult, f.statusErr
 }
 
+func (f *fakeBeamController) PairAirPlay(ctx context.Context, req domain.PairAirPlayRequest) (*domain.PairAirPlayResult, error) {
+	f.mu.Lock()
+	f.pairReq = req
+	f.mu.Unlock()
+	return f.pairResult, f.pairErr
+}
+
 func (f *fakeLocalHardwareLister) ListLocalHardware(ctx context.Context, timeoutMS int, includeUnreachable bool) ([]domain.Device, error) {
 	f.timeoutMS = timeoutMS
 	f.includeUnreachable = includeUnreachable
@@ -160,8 +170,8 @@ func TestInitializeAndToolsList(t *testing.T) {
 
 	toolResult := responses[1]["result"].(map[string]any)
 	tools := toolResult["tools"].([]any)
-	if len(tools) != 8 {
-		t.Fatalf("expected 8 tools, got %d", len(tools))
+	if len(tools) != 9 {
+		t.Fatalf("expected 9 tools, got %d", len(tools))
 	}
 }
 
@@ -1948,8 +1958,8 @@ func TestModernToolsListCarriesResultTypeAndCachingHints(t *testing.T) {
 	if result["resultType"].(string) != "complete" {
 		t.Fatalf("resultType mismatch: %#v", result["resultType"])
 	}
-	if len(result["tools"].([]any)) != 8 {
-		t.Fatalf("expected 8 tools, got %d", len(result["tools"].([]any)))
+	if len(result["tools"].([]any)) != 9 {
+		t.Fatalf("expected 9 tools, got %d", len(result["tools"].([]any)))
 	}
 	if result["ttlMs"].(float64) <= 0 {
 		t.Fatalf("ttlMs must be a positive freshness hint: %#v", result["ttlMs"])
@@ -2170,7 +2180,7 @@ func TestLegacyInitializeIsUnaffectedByModernValidation(t *testing.T) {
 		t.Fatalf("legacy initialize must not carry resultType: %#v", initResult)
 	}
 
-	if len(responses[1]["result"].(map[string]any)["tools"].([]any)) != 8 {
+	if len(responses[1]["result"].(map[string]any)["tools"].([]any)) != 9 {
 		t.Fatalf("legacy tools/list must still list every tool")
 	}
 }
@@ -2346,7 +2356,7 @@ func TestLegacyEraResultsCarryNoModernFields(t *testing.T) {
 	}
 
 	// The legacy payloads themselves must survive intact.
-	if len(responses[1]["result"].(map[string]any)["tools"].([]any)) != 8 {
+	if len(responses[1]["result"].(map[string]any)["tools"].([]any)) != 9 {
 		t.Fatalf("legacy tools/list must still list every tool")
 	}
 	if len(responses[2]["result"].(map[string]any)["content"].([]any)) == 0 {
@@ -2378,7 +2388,7 @@ func TestRequestWithoutMetaCarriesNoModernFields(t *testing.T) {
 	}
 
 	result := responses[0]["result"].(map[string]any)
-	if len(result["tools"].([]any)) != 8 {
+	if len(result["tools"].([]any)) != 9 {
 		t.Fatalf("tools/list must list every tool: %#v", result)
 	}
 	if _, exists := result["resultType"]; exists {
@@ -2495,4 +2505,58 @@ func TestSeekBeamingSchemaBoundsValue(t *testing.T) {
 		return
 	}
 	t.Fatal("seek_beaming tool not found")
+}
+
+func TestToolsCallPairAirPlay(t *testing.T) {
+	input := bytes.NewBuffer(nil)
+	output := bytes.NewBuffer(nil)
+	controller := &fakeBeamController{
+		pairResult: &domain.PairAirPlayResult{
+			OK: true, DeviceID: "dev_ap", DeviceName: "Apple TV",
+			Status: domain.PairStatusPaired, Message: "Paired with Apple TV.",
+		},
+	}
+	writeRequest(t, input, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "pair_airplay",
+			"arguments": map[string]any{"target_device": " Apple TV ", "pin": "1234\n"},
+		},
+	})
+	// A blank PIN is a malformed call, not a request to start pairing.
+	writeRequest(t, input, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "pair_airplay",
+			"arguments": map[string]any{"target_device": "Apple TV", "pin": "  "},
+		},
+	})
+
+	srv := New(input, output, Config{BeamController: controller})
+	if err := srv.Run(context.Background()); err != nil {
+		t.Fatalf("run server: %v", err)
+	}
+	responses := readResponses(t, output.Bytes())
+	if len(responses) != 2 {
+		t.Fatalf("expected 2 responses, got %d", len(responses))
+	}
+	// Tool calls run concurrently, so responses may arrive in any order.
+	byID := map[float64]map[string]any{}
+	for _, resp := range responses {
+		byID[resp["id"].(float64)] = resp
+	}
+	structured := byID[1]["result"].(map[string]any)["structuredContent"].(map[string]any)
+	if structured["status"] != domain.PairStatusPaired {
+		t.Fatalf("unexpected pair result: %v", structured)
+	}
+	if controller.pairReq.TargetDevice != "Apple TV" || controller.pairReq.PIN != "1234" {
+		t.Fatalf("unexpected pair request: %+v", controller.pairReq)
+	}
+	if code := byID[2]["error"].(map[string]any)["code"].(float64); code != -32602 {
+		t.Fatalf("expected invalid params for blank pin, got %v", byID[2])
+	}
 }
