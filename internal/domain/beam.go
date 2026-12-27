@@ -124,3 +124,26 @@ func (e *ToolError) Error() string {
 	}
 	return e.Code + ": " + e.Message
 }
+
+// PairAirPlayRequest starts an AirPlay pairing (PIN empty) or completes it
+// with the PIN the receiver shows, or its AirPlay password.
+type PairAirPlayRequest struct {
+	TargetDevice string `json:"target_device"`
+	PIN          string `json:"pin,omitempty"`
+}
+
+// Pairing statuses.
+const (
+	PairStatusPINRequired      = "pin_required"
+	PairStatusPasswordRequired = "password_required"
+	PairStatusWaitingAccept    = "waiting_accept"
+	PairStatusPaired           = "paired"
+)
+
+type PairAirPlayResult struct {
+	OK         bool   `json:"ok"`
+	DeviceID   string `json:"device_id"`
+	DeviceName string `json:"device_name,omitempty"`
+	Status     string `json:"status"`
+	Message    string `json:"message"`
+}

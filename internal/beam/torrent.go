@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"go2tv.app/go2tv/v2/mediasource"
-	"go2tv.app/go2tv/v2/torrentstream"
+	"go2tv.app/go2tv/v3/mediasource"
+	"go2tv.app/go2tv/v3/torrentstream"
 	"go2tv.app/mcp-beam/internal/domain"
 )
 

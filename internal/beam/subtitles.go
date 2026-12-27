@@ -12,7 +12,7 @@ import (
 	"strings"
 	"sync"
 
-	"go2tv.app/go2tv/v2/utils"
+	"go2tv.app/go2tv/v3/utils"
 )
 
 // localSubtitles holds the captions selected for a prepared local playback.

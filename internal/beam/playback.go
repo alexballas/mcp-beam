@@ -6,9 +6,9 @@ import (
 	"net/url"
 	"strings"
 
-	"go2tv.app/go2tv/v2/castsubtitles"
-	"go2tv.app/go2tv/v2/mediasource"
-	"go2tv.app/go2tv/v2/utils"
+	"go2tv.app/go2tv/v3/castsubtitles"
+	"go2tv.app/go2tv/v3/mediasource"
+	"go2tv.app/go2tv/v3/utils"
 	"go2tv.app/mcp-beam/internal/domain"
 )
 

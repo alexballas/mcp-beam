@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"go2tv.app/go2tv/v2/castprotocol"
-	"go2tv.app/go2tv/v2/httphandlers"
-	"go2tv.app/go2tv/v2/soapcalls"
-	"go2tv.app/go2tv/v2/utils"
+	"go2tv.app/go2tv/v3/castprotocol"
+	"go2tv.app/go2tv/v3/httphandlers"
+	"go2tv.app/go2tv/v3/soapcalls"
+	"go2tv.app/go2tv/v3/utils"
 	"go2tv.app/mcp-beam/internal/adapters"
 	"go2tv.app/mcp-beam/internal/domain"
 )
@@ -2903,7 +2903,7 @@ func TestBeamMediaUnsupportedProtocolHasActionableLimitation(t *testing.T) {
 		ID:       "dev_unsupported_protocol",
 		Name:     "Unknown Protocol TV",
 		Address:  "http://127.0.0.1:8009",
-		Protocol: "airplay",
+		Protocol: "miracast",
 	}}}
 	manager := NewManager(discovery, &fakeCastFactory{client: &fakeCastClient{}}, nil)
 	defer manager.Close(context.Background())

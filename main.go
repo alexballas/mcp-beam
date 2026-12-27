@@ -31,6 +31,7 @@ type selfTestOutput struct {
 		DiscoveryWired bool `json:"discovery_wired"`
 		CastWired      bool `json:"cast_wired"`
 		DLNAWired      bool `json:"dlna_wired"`
+		AirPlayWired   bool `json:"airplay_wired"`
 	} `json:"go2tv_adapters"`
 	Dependencies diagnostics.DependencyReport `json:"dependencies"`
 }
@@ -57,6 +58,7 @@ func main() {
 		out.Go2TVAdapters.DiscoveryWired = bundle.Discovery != nil
 		out.Go2TVAdapters.CastWired = bundle.CastFactory != nil
 		out.Go2TVAdapters.DLNAWired = bundle.DLNAFactory != nil
+		out.Go2TVAdapters.AirPlayWired = bundle.AirPlay != nil
 
 		encoder := json.NewEncoder(os.Stdout)
 		encoder.SetIndent("", "  ")
@@ -105,7 +107,7 @@ func main() {
 	})
 	discoverySvc := discovery.NewService(bundle.Discovery, runCtx)
 	discoverySvc.Start()
-	beamManager := beam.NewManager(discoverySvc, bundle.CastFactory, bundle.DLNAFactory)
+	beamManager := beam.NewManager(discoverySvc, bundle.CastFactory, bundle.DLNAFactory, beam.WithAirPlay(bundle.AirPlay))
 	srv := mcpserver.New(os.Stdin, os.Stdout, mcpserver.Config{
 		ServerName:          "mcp-beam",
 		ServerVersion:       buildinfo.Version,
