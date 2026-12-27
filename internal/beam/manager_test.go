@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -112,6 +113,7 @@ type fakeCastClient struct {
 	loadOnExistingErr   error
 	loadDelay           time.Duration
 	loadBlock           <-chan struct{}
+	onCall              func(string)
 	seekErr             error
 	playErr             error
 	pauseErr            error
@@ -154,6 +156,9 @@ func (f *fakeCastClient) ConnectContext(ctx context.Context) error {
 		}
 	}
 	f.connectCalls++
+	if f.onCall != nil {
+		f.onCall("connect")
+	}
 	if len(f.connectErrs) > 0 {
 		idx := f.connectCalls - 1
 		if idx >= len(f.connectErrs) {
@@ -241,6 +246,9 @@ func (f *fakeCastClient) ForceClose() error {
 
 func (f *fakeCastClient) Stop() error {
 	f.stopCalls++
+	if f.onCall != nil {
+		f.onCall("stop")
+	}
 	return f.stopErr
 }
 
@@ -330,6 +338,7 @@ type fakeDLNAPayload struct {
 
 	actions   []string
 	actionErr map[string]error
+	onAction  func(string)
 
 	transportResponses [][]string
 	transportErr       error
@@ -359,6 +368,9 @@ type fakeDLNAPayload struct {
 func (f *fakeDLNAPayload) SendtoTVContext(ctx context.Context, action string) error {
 	f.mu.Lock()
 	f.actions = append(f.actions, action)
+	if f.onAction != nil {
+		f.onAction(action)
+	}
 	block := f.blockPlayUntilContextDone && action == "Play1"
 	blockStop := f.blockStopUntilContextDone && action == "Stop"
 	delay := time.Duration(0)
@@ -3176,6 +3188,57 @@ func TestBeamMediaReplacesActiveSessionPerDevice(t *testing.T) {
 	}
 	if _, ok := manager.sessionsByID[first.SessionID]; ok {
 		t.Fatal("expected first session to be removed")
+	}
+}
+
+// Stop addresses the whole device, so a Stop sent after the new media started
+// would end the new playback.
+func TestBeamMediaStopsActiveSessionBeforeStartingNewMedia(t *testing.T) {
+	media := filepath.Join(t.TempDir(), "movie.mp4")
+	if err := os.WriteFile(media, []byte("media"), 0o600); err != nil {
+		t.Fatalf("write media: %v", err)
+	}
+	var mu sync.Mutex
+	var calls []string
+	record := func(name string) func(string) {
+		return func(call string) {
+			mu.Lock()
+			defer mu.Unlock()
+			calls = append(calls, name+" "+call)
+		}
+	}
+	tt := []struct {
+		protocol string
+		want     []string
+	}{
+		{"chromecast", []string{"old connect", "old stop", "new connect"}},
+		{"dlna", []string{"old Play1", "old Stop", "new Play1"}},
+	}
+	for _, tc := range tt {
+		t.Run(tc.protocol, func(t *testing.T) {
+			calls = nil
+			manager := NewManager(
+				&fakeDiscovery{devices: []domain.Device{{ID: "dev_1", Name: "TV", Address: "http://127.0.0.1:8009", Protocol: tc.protocol}}},
+				&fakeCastFactory{clients: []*fakeCastClient{{onCall: record("old")}, {onCall: record("new")}}},
+				&fakeDLNAFactory{payloads: []*fakeDLNAPayload{
+					{listenAddr: "127.0.0.1:3510", onAction: record("old")},
+					{listenAddr: "127.0.0.1:3511", onAction: record("new")},
+				}},
+			)
+			defer manager.Close(context.Background())
+			manager.serverFactory = &fakeServerFactory{}
+			manager.listenAddressForDevice = func(string) (string, error) { return "127.0.0.1:3550", nil }
+			for range 2 {
+				if _, err := manager.BeamMedia(context.Background(), domain.BeamRequest{Source: media, TargetDevice: "dev_1", Transcode: "never"}); err != nil {
+					t.Fatalf("beam media: %v", err)
+				}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(calls, tc.want) {
+				t.Fatalf("calls = %q, want %q", calls, tc.want)
+			}
+		})
 	}
 }
 

@@ -1509,6 +1509,7 @@ func staticTools() []tool {
 			Description: "Pair with an AirPlay receiver that requires it (beam_media returns AIRPLAY_PAIRING_REQUIRED), such as an Apple TV. " +
 				"Pairing takes two calls: first call with only target_device; the receiver then shows a 4-digit PIN on screen (status pin_required) or asks for its AirPlay password (status password_required). " +
 				"Ask the user for it, then call again with the same target_device and pin. A wrong PIN makes the receiver show a new one. " +
+				"Status not_required means the receiver takes beam_media without pairing. " +
 				"Pairing is needed once per receiver; it is saved and shared with go2tv.",
 			InputSchema: map[string]any{
 				"type": "object",

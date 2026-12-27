@@ -513,6 +513,44 @@ func TestPairAirPlayReportsPairingEndedBetweenCalls(t *testing.T) {
 	}
 }
 
+func TestPairAirPlayReceiverAnnouncingPINLessSessions(t *testing.T) {
+	tt := []struct {
+		name       string
+		connectErr error
+		want       string
+		pairs      int
+	}{
+		// A saved pairing would break casting to it, in go2tv too.
+		{"accepts them", nil, domain.PairStatusNotRequired, 0},
+		{"refuses them", airplaycast.ErrPairingRequired, domain.PairStatusPINRequired, 1},
+	}
+	for _, tc := range tt {
+		t.Run(tc.name, func(t *testing.T) {
+			pairs := make(chan struct{}, 1)
+			ap := &fakeAirPlay{
+				client: &fakeAirPlayClient{connectErr: tc.connectErr},
+				store:  &memoryStore{},
+				known:  true,
+				info:   airplay.ReceiverInfo{Features: airplay.Features{1 << airplay.FeatureSystemPairing}},
+				pair: func(ctx context.Context, cfg airplaycast.PairConfig) (airplaycreds.Record, error) {
+					pairs <- struct{}{}
+					cfg.Stage(airplaycast.EnterPIN)
+					_, err := cfg.PIN(ctx)
+					return airplaycreds.Record{}, err
+				},
+			}
+			m := newAirPlayTestManager(t, ap)
+			got, err := m.PairAirPlay(context.Background(), domain.PairAirPlayRequest{TargetDevice: airplayTestDevice.ID})
+			if err != nil || got.Status != tc.want {
+				t.Fatalf("PairAirPlay: %+v, %v, want status %s", got, err, tc.want)
+			}
+			if len(pairs) != tc.pairs {
+				t.Fatalf("pairings started = %d, want %d", len(pairs), tc.pairs)
+			}
+		})
+	}
+}
+
 func TestPairAirPlayRejectsNonAirPlayDevice(t *testing.T) {
 	dlna := domain.Device{ID: "dev_dlna", Name: "TV", Address: "http://127.0.0.1:1400/desc.xml", Protocol: "dlna"}
 	m := newAirPlayTestManager(t, &fakeAirPlay{client: &fakeAirPlayClient{}, store: &memoryStore{}}, dlna)

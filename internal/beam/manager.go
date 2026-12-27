@@ -854,6 +854,7 @@ func (m *Manager) beamChromecast(ctx context.Context, req domain.BeamRequest, de
 		_ = client.ForceClose()
 		return nil, err
 	}
+	m.stopActiveSession(ctx, device.ID)
 	startupCtx, cancelStartup := m.operationContext(ctx)
 	defer cancelStartup()
 	if err := m.withRetry(startupCtx, func() error {
@@ -1873,6 +1874,19 @@ func (m *Manager) storeSession(sess *session) (*session, bool) {
 	m.sessionsByID[sess.ID] = sess
 	m.sessionByDeviceID[sess.DeviceID] = sess.ID
 	return replaced, true
+}
+
+// stopActiveSession ends the device's session before new media starts there.
+// Stop addresses the device, not one session: sent afterwards it would end
+// the new playback.
+func (m *Manager) stopActiveSession(ctx context.Context, deviceID string) {
+	if ctx.Err() != nil {
+		return
+	}
+	m.mu.Lock()
+	id := m.sessionByDeviceID[deviceID]
+	m.mu.Unlock()
+	_ = shutdownSession(m.detachSessionByID(id))
 }
 
 func (m *Manager) snapshotSessions() []*session {

@@ -271,6 +271,7 @@ func (m *Manager) startDLNAServerAndPlay(ctx context.Context, device *domain.Dev
 		_, _ = stopDLNAPayload(payload)
 		server.StopServer()
 	}
+	m.stopActiveSession(ctx, device.ID)
 	if err := m.startDLNARendererPlayback(ctx, payload); err != nil {
 		if dlnaPlayReachedRenderer(err) {
 			abort()
