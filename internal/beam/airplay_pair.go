@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"go2tv.app/go2tv/v2/airplay"
-	"go2tv.app/go2tv/v2/airplaycast"
+	"go2tv.app/go2tv/v3/airplay"
+	"go2tv.app/go2tv/v3/airplaycast"
 	"go2tv.app/mcp-beam/internal/domain"
 )
 
@@ -27,19 +27,22 @@ const (
 type airplayPairing struct {
 	device   domain.Device
 	password bool
+	started  time.Time
 	cancel   context.CancelFunc
 	pin      chan string
 
-	mu      sync.Mutex
-	stages  []airplaycast.PairStage
-	done    bool
-	err     error
-	changed chan struct{}
+	mu     sync.Mutex
+	stages []airplaycast.PairStage
+	// prompted: the caller was told to bring a PIN.
+	prompted bool
+	done     bool
+	err      error
+	changed  chan struct{}
 }
 
 func newAirPlayPairing(device domain.Device, password bool, cancel context.CancelFunc) *airplayPairing {
 	return &airplayPairing{
-		device: device, password: password, cancel: cancel,
+		device: device, password: password, started: time.Now(), cancel: cancel,
 		pin:     make(chan string, 1),
 		changed: make(chan struct{}),
 	}
@@ -62,6 +65,21 @@ func (p *airplayPairing) finish(err error) {
 	defer p.mu.Unlock()
 	p.done, p.err = true, err
 	p.notifyLocked()
+}
+
+// resumable reports a pairing the next call without a PIN continues instead
+// of restarting: the caller has not seen its result or PIN prompt yet, such
+// as an accept prompt answered between two calls.
+func (p *airplayPairing) resumable() bool {
+	if p == nil || time.Since(p.started) >= airplayPairLifetime {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.done || !p.prompted {
+		return true
+	}
+	return p.stages[len(p.stages)-1] != airplaycast.EnterPIN
 }
 
 type pairSnapshot struct {
@@ -155,7 +173,13 @@ func (m *Manager) startAirPlayPairing(ctx context.Context, device *domain.Device
 		cancel()
 		return nil, toolError("INTERNAL_ERROR", "beam manager is shutting down")
 	}
-	if old := m.pairings[device.ID]; old != nil {
+	old := m.pairings[device.ID]
+	if old.resumable() {
+		m.pairMu.Unlock()
+		cancel()
+		return m.awaitPINPrompt(ctx, old)
+	}
+	if old != nil {
 		old.cancel()
 	}
 	m.pairings[device.ID] = p
@@ -185,6 +209,10 @@ func (m *Manager) startAirPlayPairing(ctx context.Context, device *domain.Device
 		p.finish(err)
 	}()
 
+	return m.awaitPINPrompt(ctx, p)
+}
+
+func (m *Manager) awaitPINPrompt(ctx context.Context, p *airplayPairing) (*domain.PairAirPlayResult, error) {
 	snap := p.wait(ctx, func(s pairSnapshot) bool {
 		stage, ok := s.last()
 		return ok && stage == airplaycast.EnterPIN
@@ -196,12 +224,17 @@ func (m *Manager) finishAirPlayPairing(ctx context.Context, device *domain.Devic
 	m.pairMu.Lock()
 	p := m.pairings[device.ID]
 	m.pairMu.Unlock()
-	if p == nil || p.snapshot().done {
+	if p == nil {
 		return nil, &domain.ToolError{
 			Code:           "AIRPLAY_PAIRING_NOT_STARTED",
 			Message:        fmt.Sprintf("no AirPlay pairing is waiting for a PIN on %q", device.Name),
 			SuggestedFixes: []string{"Call pair_airplay without pin to start pairing, then call it again with the PIN the receiver shows."},
 		}
+	}
+	before := p.snapshot()
+	if before.done {
+		// It ended between the calls: report how.
+		return m.pairingResult(p, before)
 	}
 	if !p.password {
 		pin = strings.TrimSpace(pin)
@@ -209,7 +242,6 @@ func (m *Manager) finishAirPlayPairing(ctx context.Context, device *domain.Devic
 			return nil, toolError("INVALID_ARGUMENT", fmt.Sprintf("pin must be the %d-digit PIN the receiver shows", airplaycast.PINLength))
 		}
 	}
-	before := p.snapshot()
 	if stage, ok := before.last(); !ok || stage != airplaycast.EnterPIN {
 		return m.pairingResult(p, before)
 	}
@@ -265,6 +297,11 @@ func (m *Manager) pairingResult(p *airplayPairing, snap pairSnapshot) (*domain.P
 		return result, nil
 	}
 	stage, _ := snap.last()
+	if stage == airplaycast.EnterPIN {
+		p.mu.Lock()
+		p.prompted = true
+		p.mu.Unlock()
+	}
 	switch {
 	case stage == airplaycast.EnterPIN && p.password:
 		result.Status = domain.PairStatusPasswordRequired

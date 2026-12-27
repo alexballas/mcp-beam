@@ -525,7 +525,7 @@ Finish with the PIN:
 On success, `structuredContent` includes `ok`, `device_id`, `device_name`, `message` and `status`:
 - `pin_required`: the receiver shows a PIN; call again with it.
 - `password_required`: the receiver wants its AirPlay password; call again with it as `pin`.
-- `waiting_accept`: the receiver has not answered yet (a Mac may ask its user to accept); accept it, then start again.
+- `waiting_accept`: the receiver has not answered yet (a Mac may ask its user to accept); accept it, then call again without `pin` to continue.
 - `paired`: done; retry `beam_media`.
 
 A wrong PIN returns `AIRPLAY_WRONG_PIN` and the receiver shows a new PIN: call again with it. After three wrong PINs, or after five minutes, pairing ends and must be started again.
@@ -889,9 +889,7 @@ Startup issues:
 
 ## Development
 
-The Go2TV revision pinned in `go.mod` includes the public `torrentstream`, `mediasource`, and `castsubtitles` packages and synchronized DLNA control and stream APIs. Builds use the published dependency without a local Go2TV checkout. The minimum Go version is 1.27, matching the upstream module.
-
-AirPlay support needs the public `airplaycast`, `airplaymedia` and `airplaycreds` packages, which are not in a tagged Go2TV release yet, so `go.mod` pins a Go2TV `devel` commit. Replace it with the first release that includes them.
+The Go2TV revision pinned in `go.mod` includes the public `torrentstream`, `mediasource`, `castsubtitles`, `airplaycast`, `airplaymedia` and `airplaycreds` packages and synchronized DLNA control and stream APIs. Builds use the published dependency without a local Go2TV checkout. The minimum Go version is 1.27.5, matching the upstream module.
 
 To develop against a local Go2TV checkout, use a separate Go workspace and point `GOWORK` at it when building. Keep temporary checkout paths out of `go.mod`.
 

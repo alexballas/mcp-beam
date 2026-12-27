@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"go2tv.app/go2tv/v2/airplay"
-	"go2tv.app/go2tv/v2/airplaycast"
-	"go2tv.app/go2tv/v2/airplaycreds"
-	"go2tv.app/go2tv/v2/airplaymedia"
-	"go2tv.app/go2tv/v2/utils"
+	"go2tv.app/go2tv/v3/airplay"
+	"go2tv.app/go2tv/v3/airplaycast"
+	"go2tv.app/go2tv/v3/airplaycreds"
+	"go2tv.app/go2tv/v3/airplaymedia"
+	"go2tv.app/go2tv/v3/utils"
 	"go2tv.app/mcp-beam/internal/adapters"
 	"go2tv.app/mcp-beam/internal/domain"
 )
@@ -446,6 +446,70 @@ func TestPairAirPlayTwoStepWithWrongPIN(t *testing.T) {
 	_, err = m.PairAirPlay(ctx, domain.PairAirPlayRequest{TargetDevice: airplayTestDevice.ID, PIN: "1234"})
 	if !errors.As(err, &toolErr) || toolErr.Code != "AIRPLAY_PAIRING_NOT_STARTED" {
 		t.Fatalf("expected AIRPLAY_PAIRING_NOT_STARTED after completion, got %v", err)
+	}
+}
+
+func TestPairAirPlayContinuesPairingAcceptedBetweenCalls(t *testing.T) {
+	accepted := make(chan struct{})
+	starts := 0
+	ap := &fakeAirPlay{
+		client: &fakeAirPlayClient{},
+		store:  &memoryStore{},
+		pair: func(ctx context.Context, cfg airplaycast.PairConfig) (airplaycreds.Record, error) {
+			starts++
+			cfg.Stage(airplaycast.WaitingAccept)
+			select {
+			case <-accepted:
+			case <-ctx.Done():
+				return airplaycreds.Record{}, ctx.Err()
+			}
+			cfg.Stage(airplaycast.EnterPIN)
+			_, err := cfg.PIN(ctx)
+			return airplaycreds.Record{}, err
+		},
+	}
+	m := newAirPlayTestManager(t, ap)
+	// The caller's request ends before the receiver's user accepts.
+	callCtx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	waiting, err := m.PairAirPlay(callCtx, domain.PairAirPlayRequest{TargetDevice: airplayTestDevice.ID})
+	if err != nil || waiting.Status != domain.PairStatusWaitingAccept {
+		t.Fatalf("start: %+v, %v", waiting, err)
+	}
+	close(accepted)
+	prompt, err := m.PairAirPlay(context.Background(), domain.PairAirPlayRequest{TargetDevice: airplayTestDevice.ID})
+	if err != nil || prompt.Status != domain.PairStatusPINRequired {
+		t.Fatalf("continue: %+v, %v", prompt, err)
+	}
+	done, err := m.PairAirPlay(context.Background(), domain.PairAirPlayRequest{TargetDevice: airplayTestDevice.ID, PIN: "1234"})
+	if err != nil || done.Status != domain.PairStatusPaired {
+		t.Fatalf("finish: %+v, %v", done, err)
+	}
+	if starts != 1 {
+		t.Fatalf("pairing started %d times, the accepted one was dropped", starts)
+	}
+}
+
+func TestPairAirPlayReportsPairingEndedBetweenCalls(t *testing.T) {
+	ended := make(chan struct{})
+	ap := &fakeAirPlay{
+		client: &fakeAirPlayClient{},
+		store:  &memoryStore{},
+		pair: func(ctx context.Context, cfg airplaycast.PairConfig) (airplaycreds.Record, error) {
+			cfg.Stage(airplaycast.EnterPIN)
+			<-ended
+			return airplaycreds.Record{}, context.DeadlineExceeded
+		},
+	}
+	m := newAirPlayTestManager(t, ap)
+	if _, err := m.PairAirPlay(context.Background(), domain.PairAirPlayRequest{TargetDevice: airplayTestDevice.ID}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	close(ended)
+	_, err := m.PairAirPlay(context.Background(), domain.PairAirPlayRequest{TargetDevice: airplayTestDevice.ID, PIN: "1234"})
+	var toolErr *domain.ToolError
+	if !errors.As(err, &toolErr) || toolErr.Code != "AIRPLAY_PAIRING_TIMEOUT" {
+		t.Fatalf("expected AIRPLAY_PAIRING_TIMEOUT, got %v", err)
 	}
 }
 
