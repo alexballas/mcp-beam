@@ -893,10 +893,11 @@ func (m *Manager) beamChromecast(ctx context.Context, req domain.BeamRequest, de
 		return nil, toolError("DEVICE_UNREACHABLE", fmt.Sprintf("failed to connect to Chromecast device: %v", err))
 	}
 	// The new media loads over a running cast, which the receiver still
-	// reports until it switches.
+	// reports until it switches. Ask the old client: asking the new one would
+	// make it adopt an app that hangs, which connecting left out.
 	replacedMediaSession := 0
-	if m.activeSession(device.ID) != nil {
-		if status, err := client.GetStatus(); err == nil && status != nil {
+	if old := m.activeSession(device.ID); old != nil && old.castClient != nil {
+		if status, err := old.castClient.GetStatus(); err == nil && status != nil {
 			replacedMediaSession = status.MediaSessionID
 		}
 	}
@@ -947,6 +948,10 @@ func (m *Manager) beamChromecast(ctx context.Context, req domain.BeamRequest, de
 		sess.seekOffset = startSeconds(req.StartSeconds)
 	}
 	if err := ctx.Err(); err != nil {
+		// The old media is gone already, so its session goes too.
+		if old := m.activeSession(device.ID); old != nil {
+			shutdownSuperseded(m.detachSessionByID(old.ID))
+		}
 		_ = shutdownSession(sess)
 		return nil, err
 	}
@@ -956,10 +961,7 @@ func (m *Manager) beamChromecast(ctx context.Context, req domain.BeamRequest, de
 		_ = shutdownSession(sess)
 		return nil, toolError("INTERNAL_ERROR", "beam manager is shutting down")
 	}
-	if replaced != nil {
-		replaced.superseded = true
-	}
-	_ = shutdownSession(replaced)
+	shutdownSuperseded(replaced)
 
 	return &domain.BeamResult{
 		OK:          true,
@@ -1971,6 +1973,16 @@ func (m *Manager) stopActiveSession(deviceID string) {
 	if sess := m.activeSession(deviceID); sess != nil {
 		_ = shutdownSession(m.detachSessionByID(sess.ID))
 	}
+}
+
+// shutdownSuperseded releases a Chromecast session whose media was replaced on
+// the receiver.
+func shutdownSuperseded(sess *session) {
+	if sess == nil {
+		return
+	}
+	sess.superseded = true
+	_ = shutdownSession(sess)
 }
 
 func (m *Manager) snapshotSessions() []*session {

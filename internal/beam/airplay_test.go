@@ -557,6 +557,9 @@ func TestPairAirPlayReceiverAnnouncingPINLessSessions(t *testing.T) {
 			if err != nil || got.Status != tc.want {
 				t.Fatalf("PairAirPlay: %+v, %v, want status %s", got, err, tc.want)
 			}
+			if ap.client.closes != 1 {
+				t.Fatalf("trial session closed %d times", ap.client.closes)
+			}
 			if len(pairs) != tc.pairs {
 				t.Fatalf("pairings started = %d, want %d", len(pairs), tc.pairs)
 			}
@@ -565,6 +568,59 @@ func TestPairAirPlayReceiverAnnouncingPINLessSessions(t *testing.T) {
 				t.Fatalf("message %q, saved pairing %v", got.Message, tc.saved)
 			}
 		})
+	}
+}
+
+func TestPairAirPlayPINLessTrialKeepsPairingErrors(t *testing.T) {
+	tt := []struct {
+		err  error
+		want string
+	}{
+		{airplay.ErrPairingBusy, "AIRPLAY_PAIRING_BUSY"},
+		{airplay.ErrPairingBackoff, "AIRPLAY_PAIRING_BACKOFF"},
+		{airplay.ErrMaxPeers, "AIRPLAY_PAIRING_REJECTED"},
+	}
+	for _, tc := range tt {
+		t.Run(tc.want, func(t *testing.T) {
+			m := newAirPlayTestManager(t, pinLessAirPlay(&fakeAirPlayClient{connectErr: tc.err}))
+			_, err := m.PairAirPlay(context.Background(), domain.PairAirPlayRequest{TargetDevice: airplayTestDevice.ID})
+			var toolErr *domain.ToolError
+			if !errors.As(err, &toolErr) || toolErr.Code != tc.want {
+				t.Fatalf("got %v, want %s", err, tc.want)
+			}
+		})
+	}
+}
+
+// Each new pairing replaces the PIN the receiver shows.
+func TestPairAirPlayParallelCallsShareOnePairing(t *testing.T) {
+	pairs := make(chan struct{}, 4)
+	ap := pinLessAirPlay(&fakeAirPlayClient{connectErr: airplaycast.ErrPairingRequired})
+	ap.pair = func(ctx context.Context, cfg airplaycast.PairConfig) (airplaycreds.Record, error) {
+		pairs <- struct{}{}
+		cfg.Stage(airplaycast.EnterPIN)
+		_, err := cfg.PIN(ctx)
+		return airplaycreds.Record{}, err
+	}
+	m := newAirPlayTestManager(t, ap)
+	unlock, err := m.lockDevice(context.Background(), airplayTestDevice.ID)
+	if err != nil {
+		t.Fatalf("lockDevice: %v", err)
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			got, err := m.PairAirPlay(context.Background(), domain.PairAirPlayRequest{TargetDevice: airplayTestDevice.ID})
+			if err != nil || got.Status != domain.PairStatusPINRequired {
+				t.Errorf("PairAirPlay: %+v, %v", got, err)
+			}
+		})
+	}
+	time.Sleep(50 * time.Millisecond) // all four wait for the device
+	unlock()
+	wg.Wait()
+	if len(pairs) != 1 {
+		t.Fatalf("pairings started = %d, want 1", len(pairs))
 	}
 }
 
