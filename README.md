@@ -527,6 +527,7 @@ On success, `structuredContent` includes `ok`, `device_id`, `device_name`, `mess
 - `password_required`: the receiver wants its AirPlay password; call again with it as `pin`.
 - `waiting_accept`: the receiver has not answered yet (a Mac may ask its user to accept); accept it, then call again without `pin` to continue.
 - `paired`: done; retry `beam_media`.
+- `not_required`: the receiver takes casts without pairing; use `beam_media` directly. Nothing is saved.
 
 A wrong PIN returns `AIRPLAY_WRONG_PIN` and the receiver shows a new PIN: call again with it. After three wrong PINs, or after five minutes, pairing ends and must be started again.
 

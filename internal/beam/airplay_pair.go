@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go2tv.app/go2tv/v3/airplay"
@@ -69,10 +70,14 @@ func (p *airplayPairing) finish(err error) {
 
 // resumable reports a pairing the next call without a PIN continues instead
 // of restarting: the caller has not seen its result or PIN prompt yet, such
-// as an accept prompt answered between two calls.
-func (p *airplayPairing) resumable() bool {
+// as an accept prompt answered between two calls, or a parallel call made it
+// since this one began.
+func (p *airplayPairing) resumable(callBegan time.Time) bool {
 	if p == nil || time.Since(p.started) >= airplayPairLifetime {
 		return false
+	}
+	if p.started.After(callBegan) {
+		return true
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -122,7 +127,7 @@ func (p *airplayPairing) wait(ctx context.Context, cond func(pairSnapshot) bool)
 	}
 }
 
-// PairAirPlay pairs an AirPlay receiver in two calls: without a PIN it
+// PairAirPlay pairs an AirPlay receiver that needs it in two calls: without a PIN it
 // starts a pair-setup and returns once the receiver shows its PIN; with
 // the PIN (or the receiver's AirPlay password) it completes it and saves
 // the credentials to go2tv's shared pairing store.
@@ -155,15 +160,44 @@ func (m *Manager) PairAirPlay(ctx context.Context, req domain.PairAirPlayRequest
 }
 
 func (m *Manager) startAirPlayPairing(ctx context.Context, device *domain.Device) (*domain.PairAirPlayResult, error) {
+	p, result, err := m.beginAirPlayPairing(ctx, device)
+	if p == nil {
+		return result, err
+	}
+	snap := p.wait(ctx, func(s pairSnapshot) bool {
+		stage, ok := s.last()
+		return ok && stage == airplaycast.EnterPIN
+	})
+	return m.pairingResult(p, snap)
+}
+
+// beginAirPlayPairing starts a pairing or continues the one under way. Without
+// a pairing it returns the call's answer.
+func (m *Manager) beginAirPlayPairing(ctx context.Context, device *domain.Device) (*airplayPairing, *domain.PairAirPlayResult, error) {
+	began := time.Now()
 	store := m.airplay.Store()
 	if store == nil {
-		return nil, toolError("INTERNAL_ERROR", "cannot save AirPlay pairings: the user config directory is unavailable")
+		return nil, nil, toolError("INTERNAL_ERROR", "cannot save AirPlay pairings: the user config directory is unavailable")
 	}
 	info, known := m.airplay.Receiver(device.Address)
 	if known && info.PairingMode() == airplay.PairingUnsupported {
-		return nil, airplayConnectError(airplaycast.ErrUnsupportedReceiver, device, airplay.PairingUnsupported)
+		return nil, nil, airplayConnectError(airplaycast.ErrUnsupportedReceiver, device, airplay.PairingUnsupported)
 	}
 	password := known && info.PairingMode() == airplay.PairingPassword
+	if known && info.PairingMode() == airplay.PairingTransient {
+		// Held until the pairing is registered, so a parallel call joins it.
+		unlock, err := m.lockDevice(ctx, device.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer unlock()
+		if !m.pairingStarted(device.ID) {
+			result, err := m.airplayPINLess(ctx, device, info)
+			if result != nil || err != nil {
+				return nil, result, err
+			}
+		}
+	}
 
 	pairCtx, cancel := context.WithTimeout(context.Background(), airplayPairLifetime)
 	p := newAirPlayPairing(*device, password, cancel)
@@ -171,13 +205,13 @@ func (m *Manager) startAirPlayPairing(ctx context.Context, device *domain.Device
 	if m.pairClose {
 		m.pairMu.Unlock()
 		cancel()
-		return nil, toolError("INTERNAL_ERROR", "beam manager is shutting down")
+		return nil, nil, toolError("INTERNAL_ERROR", "beam manager is shutting down")
 	}
 	old := m.pairings[device.ID]
-	if old.resumable() {
+	if old.resumable(began) {
 		m.pairMu.Unlock()
 		cancel()
-		return m.awaitPINPrompt(ctx, old)
+		return old, nil, nil
 	}
 	if old != nil {
 		old.cancel()
@@ -208,16 +242,73 @@ func (m *Manager) startAirPlayPairing(ctx context.Context, device *domain.Device
 		_, err := m.airplay.Pair(pairCtx, cfg)
 		p.finish(err)
 	}()
-
-	return m.awaitPINPrompt(ctx, p)
+	return p, nil, nil
 }
 
-func (m *Manager) awaitPINPrompt(ctx context.Context, p *airplayPairing) (*domain.PairAirPlayResult, error) {
-	snap := p.wait(ctx, func(s pairSnapshot) bool {
-		stage, ok := s.last()
-		return ok && stage == airplaycast.EnterPIN
+func (m *Manager) pairingStarted(deviceID string) bool {
+	m.pairMu.Lock()
+	defer m.pairMu.Unlock()
+	return m.pairings[deviceID] != nil
+}
+
+// airplayPINLess answers for a receiver that announces PIN-less sessions and
+// takes one; nil means it refused and needs a PIN. The caller holds the device
+// lock. Pairing one that takes it
+// is harmful: shairport-sync drops every session that uses the saved pairing.
+func (m *Manager) airplayPINLess(ctx context.Context, device *domain.Device, info airplay.ReceiverInfo) (*domain.PairAirPlayResult, error) {
+	result := &domain.PairAirPlayResult{
+		OK: true, DeviceID: device.ID, DeviceName: device.Name, Status: domain.PairStatusNotRequired,
+		Message: fmt.Sprintf("%s needs no pairing: use beam_media directly.", device.Name),
+	}
+	if sess := m.activeSession(device.ID); sess != nil && sess.airplayClient != nil && sess.airplayClient.IsConnected() {
+		// Another session would take the receiver over and end this cast.
+		return result, nil
+	}
+	var prompted atomic.Bool
+	client := m.airplay.NewClient(airplaycast.Config{
+		Addr: device.Address, Name: device.Name, PairingID: info.PairingID, DeviceID: info.DeviceID,
+		Model: info.Model, Features: info.Features, Mode: airplay.PairingTransient, AudioOnly: device.IsAudioOnly,
+		OnAcceptPrompt: func() { prompted.Store(true) },
 	})
-	return m.pairingResult(p, snap)
+	defer client.Close()
+	startCtx, cancelStart := m.airplayStartContext(ctx)
+	defer cancelStart()
+	connectCtx, cancel := context.WithTimeout(startCtx, airplayPairWait)
+	defer cancel()
+	err := client.Connect(connectCtx)
+	switch {
+	case err == nil, errors.Is(err, airplay.ErrNeedsPTP):
+		// ErrNeedsPTP: the session was accepted, only its timing failed.
+		if m.airplayPairingSaved(device, info) {
+			result.Message += " A pairing is saved for it: if casting fails, remove that pairing in go2tv's AirPlay Pairings settings."
+		}
+		return result, nil
+	case errors.Is(err, airplaycast.ErrPairingRequired):
+		return nil, nil
+	case ctx.Err() != nil:
+		return nil, ctx.Err()
+	case prompted.Load() && connectCtx.Err() != nil:
+		result.Status = domain.PairStatusWaitingAccept
+		result.Message = fmt.Sprintf("Waiting for %s: accept the AirPlay request on the receiver, then call pair_airplay again without pin.", device.Name)
+		return result, nil
+	case errors.Is(err, airplay.ErrPairingBackoff), errors.Is(err, airplay.ErrMaxPeers), errors.Is(err, airplay.ErrPairingBusy):
+		return nil, airplayPairError(err, device)
+	}
+	return nil, airplayConnectError(err, device, airplay.PairingTransient)
+}
+
+func (m *Manager) airplayPairingSaved(device *domain.Device, info airplay.ReceiverInfo) bool {
+	store := m.airplay.Store()
+	if store == nil {
+		return false
+	}
+	addr := strings.TrimPrefix(device.Address, "http://")
+	for _, key := range airplaycast.StoreKeys(info.PairingID, info.DeviceID, addr) {
+		if _, ok, err := store.Lookup(key); err == nil && ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) finishAirPlayPairing(ctx context.Context, device *domain.Device, pin string) (*domain.PairAirPlayResult, error) {

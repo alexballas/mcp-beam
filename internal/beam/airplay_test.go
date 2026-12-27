@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,22 +21,35 @@ import (
 )
 
 type fakeAirPlayClient struct {
-	mu          sync.Mutex
-	cfg         airplaycast.Config
-	connectErr  error
-	loadErrs    []error
-	loads       []airplaycast.LoadRequest
-	seeks       []int
-	plays       int
-	pauses      int
-	stops       int
-	closes      int
-	status      airplaycast.Status
-	statusErr   error
-	disconnects bool
+	mu         sync.Mutex
+	cfg        airplaycast.Config
+	connectErr error
+	connects   int
+	// holdForAccept: the receiver's user never answers its accept prompt.
+	holdForAccept bool
+	loadErrs      []error
+	loads         []airplaycast.LoadRequest
+	seeks         []int
+	plays         int
+	pauses        int
+	stops         int
+	closes        int
+	status        airplaycast.Status
+	statusErr     error
+	disconnects   bool
 }
 
-func (c *fakeAirPlayClient) Connect(context.Context) error { return c.connectErr }
+func (c *fakeAirPlayClient) Connect(ctx context.Context) error {
+	c.mu.Lock()
+	c.connects++
+	c.mu.Unlock()
+	if c.holdForAccept {
+		c.cfg.OnAcceptPrompt()
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return c.connectErr
+}
 
 func (c *fakeAirPlayClient) Load(_ context.Context, req airplaycast.LoadRequest) error {
 	c.mu.Lock()
@@ -513,6 +527,141 @@ func TestPairAirPlayReportsPairingEndedBetweenCalls(t *testing.T) {
 	}
 }
 
+func TestPairAirPlayReceiverAnnouncingPINLessSessions(t *testing.T) {
+	tt := []struct {
+		name       string
+		connectErr error
+		saved      bool
+		want       string
+		pairs      int
+	}{
+		// A new pairing would break casting to it, in go2tv too.
+		{name: "accepts them", want: domain.PairStatusNotRequired},
+		{name: "accepts them but needs PTP timing", connectErr: airplay.ErrNeedsPTP, want: domain.PairStatusNotRequired},
+		{name: "accepts them despite a saved pairing", saved: true, want: domain.PairStatusNotRequired},
+		{name: "refuses them", connectErr: airplaycast.ErrPairingRequired, want: domain.PairStatusPINRequired, pairs: 1},
+	}
+	for _, tc := range tt {
+		t.Run(tc.name, func(t *testing.T) {
+			pairs := make(chan struct{}, 2)
+			ap := pinLessAirPlay(&fakeAirPlayClient{connectErr: tc.connectErr})
+			ap.store = &memoryStore{saved: tc.saved}
+			ap.pair = func(ctx context.Context, cfg airplaycast.PairConfig) (airplaycreds.Record, error) {
+				pairs <- struct{}{}
+				cfg.Stage(airplaycast.EnterPIN)
+				_, err := cfg.PIN(ctx)
+				return airplaycreds.Record{}, err
+			}
+			m := newAirPlayTestManager(t, ap)
+			got, err := m.PairAirPlay(context.Background(), domain.PairAirPlayRequest{TargetDevice: airplayTestDevice.ID})
+			if err != nil || got.Status != tc.want {
+				t.Fatalf("PairAirPlay: %+v, %v, want status %s", got, err, tc.want)
+			}
+			if ap.client.closes != 1 {
+				t.Fatalf("trial session closed %d times", ap.client.closes)
+			}
+			if len(pairs) != tc.pairs {
+				t.Fatalf("pairings started = %d, want %d", len(pairs), tc.pairs)
+			}
+			// beam_media prefers a saved pairing, which may be the broken kind.
+			if strings.Contains(got.Message, "pairing is saved") != tc.saved {
+				t.Fatalf("message %q, saved pairing %v", got.Message, tc.saved)
+			}
+		})
+	}
+}
+
+func TestPairAirPlayPINLessTrialKeepsPairingErrors(t *testing.T) {
+	tt := []struct {
+		err  error
+		want string
+	}{
+		{airplay.ErrPairingBusy, "AIRPLAY_PAIRING_BUSY"},
+		{airplay.ErrPairingBackoff, "AIRPLAY_PAIRING_BACKOFF"},
+		{airplay.ErrMaxPeers, "AIRPLAY_PAIRING_REJECTED"},
+	}
+	for _, tc := range tt {
+		t.Run(tc.want, func(t *testing.T) {
+			m := newAirPlayTestManager(t, pinLessAirPlay(&fakeAirPlayClient{connectErr: tc.err}))
+			_, err := m.PairAirPlay(context.Background(), domain.PairAirPlayRequest{TargetDevice: airplayTestDevice.ID})
+			var toolErr *domain.ToolError
+			if !errors.As(err, &toolErr) || toolErr.Code != tc.want {
+				t.Fatalf("got %v, want %s", err, tc.want)
+			}
+		})
+	}
+}
+
+// Each new pairing replaces the PIN the receiver shows.
+func TestPairAirPlayParallelCallsShareOnePairing(t *testing.T) {
+	pairs := make(chan struct{}, 4)
+	ap := pinLessAirPlay(&fakeAirPlayClient{connectErr: airplaycast.ErrPairingRequired})
+	ap.pair = func(ctx context.Context, cfg airplaycast.PairConfig) (airplaycreds.Record, error) {
+		pairs <- struct{}{}
+		cfg.Stage(airplaycast.EnterPIN)
+		_, err := cfg.PIN(ctx)
+		return airplaycreds.Record{}, err
+	}
+	m := newAirPlayTestManager(t, ap)
+	unlock, err := m.lockDevice(context.Background(), airplayTestDevice.ID)
+	if err != nil {
+		t.Fatalf("lockDevice: %v", err)
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			got, err := m.PairAirPlay(context.Background(), domain.PairAirPlayRequest{TargetDevice: airplayTestDevice.ID})
+			if err != nil || got.Status != domain.PairStatusPINRequired {
+				t.Errorf("PairAirPlay: %+v, %v", got, err)
+			}
+		})
+	}
+	time.Sleep(50 * time.Millisecond) // all four wait for the device
+	unlock()
+	wg.Wait()
+	if len(pairs) != 1 {
+		t.Fatalf("pairings started = %d, want 1", len(pairs))
+	}
+}
+
+// Another session would take the receiver over and end the cast.
+func TestPairAirPlayLeavesRunningCastAlone(t *testing.T) {
+	client := &fakeAirPlayClient{status: airplaycast.Status{PlayerState: airplaycast.StatePlaying}}
+	ap := pinLessAirPlay(client)
+	ap.prepare = func(req airplaymedia.Request) (*airplaymedia.Prepared, error) {
+		return &airplaymedia.Prepared{Form: airplaymedia.FormDirectFile, Path: req.Media, MediaType: "audio/mpeg", SubtitleTrack: -1}, nil
+	}
+	m := newAirPlayTestManager(t, ap)
+	if _, err := m.BeamMedia(context.Background(), domain.BeamRequest{Source: writeTestMedia(t, "song.mp3"), TargetDevice: airplayTestDevice.ID}); err != nil {
+		t.Fatalf("BeamMedia: %v", err)
+	}
+	got, err := m.PairAirPlay(context.Background(), domain.PairAirPlayRequest{TargetDevice: airplayTestDevice.ID})
+	if err != nil || got.Status != domain.PairStatusNotRequired {
+		t.Fatalf("PairAirPlay: %+v, %v", got, err)
+	}
+	if client.connects != 1 {
+		t.Fatalf("receiver connections = %d, want the cast's only", client.connects)
+	}
+}
+
+func TestPairAirPlayPINLessWaitsForAccept(t *testing.T) {
+	m := newAirPlayTestManager(t, pinLessAirPlay(&fakeAirPlayClient{holdForAccept: true}))
+	m.airplayStartTimeout = 20 * time.Millisecond
+	got, err := m.PairAirPlay(context.Background(), domain.PairAirPlayRequest{TargetDevice: airplayTestDevice.ID})
+	if err != nil || got.Status != domain.PairStatusWaitingAccept {
+		t.Fatalf("PairAirPlay: %+v, %v", got, err)
+	}
+}
+
+func pinLessAirPlay(client *fakeAirPlayClient) *fakeAirPlay {
+	return &fakeAirPlay{
+		client: client,
+		store:  &memoryStore{},
+		known:  true,
+		info:   airplay.ReceiverInfo{PairingID: "psi-1", Features: airplay.Features{1 << airplay.FeatureSystemPairing}},
+	}
+}
+
 func TestPairAirPlayRejectsNonAirPlayDevice(t *testing.T) {
 	dlna := domain.Device{ID: "dev_dlna", Name: "TV", Address: "http://127.0.0.1:1400/desc.xml", Protocol: "dlna"}
 	m := newAirPlayTestManager(t, &fakeAirPlay{client: &fakeAirPlayClient{}, store: &memoryStore{}}, dlna)
@@ -552,10 +701,10 @@ func TestPairAirPlayPasswordReceiver(t *testing.T) {
 	}
 }
 
-type memoryStore struct{}
+type memoryStore struct{ saved bool }
 
-func (*memoryStore) Lookup(airplaycreds.Key) (airplaycreds.Record, bool, error) {
-	return airplaycreds.Record{}, false, nil
+func (s *memoryStore) Lookup(airplaycreds.Key) (airplaycreds.Record, bool, error) {
+	return airplaycreds.Record{}, s.saved, nil
 }
 func (*memoryStore) List() ([]airplaycreds.Record, error) { return nil, nil }
 func (*memoryStore) Save(airplaycreds.Record) error       { return nil }

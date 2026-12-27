@@ -126,6 +126,9 @@ type Manager struct {
 	airplayPrepareTimeout       time.Duration
 	airplayStartTimeout         time.Duration
 
+	deviceLocksMu sync.Mutex
+	deviceLocks   map[string]chan struct{}
+
 	pairMu    sync.Mutex
 	pairings  map[string]*airplayPairing
 	pairClose bool
@@ -171,6 +174,7 @@ type session struct {
 	seekCancelMu  sync.Mutex
 	seekCancel    context.CancelFunc
 	seekClosing   bool
+	superseded    bool // set before shutdown: newer media runs on the receiver
 
 	monitorCancel context.CancelFunc
 	monitorDone   chan struct{}
@@ -348,6 +352,15 @@ func (m *Manager) BeamMedia(ctx context.Context, req domain.BeamRequest) (*domai
 		}
 	}()
 
+	unlock, err := m.lockDevice(ctx, device.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if m.isClosed() {
+		return nil, toolError("INTERNAL_ERROR", "beam manager is shutting down")
+	}
+
 	var result *domain.BeamResult
 	switch device.Protocol {
 	case "chromecast":
@@ -387,12 +400,28 @@ func (m *Manager) preparationContext(ctx context.Context, torrent *torrentPlayba
 	return m.operationContext(ctx)
 }
 
-func (m *Manager) StopBeaming(_ context.Context, req domain.StopRequest) (*domain.StopResult, error) {
+func (m *Manager) StopBeaming(ctx context.Context, req domain.StopRequest) (*domain.StopResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if req.SessionID == "" && req.TargetDevice == "" {
 		return nil, toolError("INTERNAL_ERROR", "either session_id or target_device is required")
 	}
 
-	sess := m.takeSession(req)
+	sess := m.peekSession(req)
+	if sess == nil {
+		return nil, toolError("DEVICE_NOT_FOUND", "no active session matches the provided target")
+	}
+	unlock, err := m.lockDevice(ctx, sess.DeviceID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if req.SessionID == "" {
+		// Names may repeat: stay on the locked device, whatever it plays by now.
+		req.TargetDevice = sess.DeviceID
+	}
+	sess = m.takeSession(req)
 	if sess == nil {
 		return nil, toolError("DEVICE_NOT_FOUND", "no active session matches the provided target")
 	}
@@ -863,6 +892,15 @@ func (m *Manager) beamChromecast(ctx context.Context, req domain.BeamRequest, de
 		_ = client.ForceClose()
 		return nil, toolError("DEVICE_UNREACHABLE", fmt.Sprintf("failed to connect to Chromecast device: %v", err))
 	}
+	// The new media loads over a running cast, which the receiver still
+	// reports until it switches. Ask the old client: asking the new one would
+	// make it adopt an app that hangs, which connecting left out.
+	replacedMediaSession := 0
+	if old := m.activeSession(device.ID); old != nil && old.castClient != nil {
+		if status, err := old.castClient.GetStatus(); err == nil && status != nil {
+			replacedMediaSession = status.MediaSessionID
+		}
+	}
 
 	loadResultCh := make(chan error, 1)
 	loadCtx, handoff, cancelLoad := m.chromecastLoadContext(startupCtx)
@@ -880,7 +918,7 @@ func (m *Manager) beamChromecast(ctx context.Context, req domain.BeamRequest, de
 		})
 	}()
 
-	if err := m.waitForChromecastPlaybackStart(startupCtx, client, loadResultCh); err != nil {
+	if err := m.waitForChromecastPlaybackStart(startupCtx, client, loadResultCh, replacedMediaSession); err != nil {
 		cancelLoad()
 		cleanupPrepared(playback)
 		_ = client.ForceClose()
@@ -910,6 +948,10 @@ func (m *Manager) beamChromecast(ctx context.Context, req domain.BeamRequest, de
 		sess.seekOffset = startSeconds(req.StartSeconds)
 	}
 	if err := ctx.Err(); err != nil {
+		// The old media is gone already, so its session goes too.
+		if old := m.activeSession(device.ID); old != nil {
+			shutdownSuperseded(m.detachSessionByID(old.ID))
+		}
 		_ = shutdownSession(sess)
 		return nil, err
 	}
@@ -919,7 +961,7 @@ func (m *Manager) beamChromecast(ctx context.Context, req domain.BeamRequest, de
 		_ = shutdownSession(sess)
 		return nil, toolError("INTERNAL_ERROR", "beam manager is shutting down")
 	}
-	_ = shutdownSession(replaced)
+	shutdownSuperseded(replaced)
 
 	return &domain.BeamResult{
 		OK:          true,
@@ -939,7 +981,7 @@ func remainingDuration(duration float64, offset int, transcoding bool) float64 {
 	return math.Max(0, duration-float64(offset))
 }
 
-func (m *Manager) waitForChromecastPlaybackStart(ctx context.Context, client adapters.CastClient, loadResultCh <-chan error) error {
+func (m *Manager) waitForChromecastPlaybackStart(ctx context.Context, client adapters.CastClient, loadResultCh <-chan error, replacedMediaSession int) error {
 	if loadResultCh == nil {
 		return errors.New("load result channel is nil")
 	}
@@ -973,6 +1015,9 @@ func (m *Manager) waitForChromecastPlaybackStart(ctx context.Context, client ada
 		case <-ticker.C:
 			status, err := client.GetStatus()
 			if err != nil || status == nil {
+				continue
+			}
+			if replacedMediaSession != 0 && status.MediaSessionID == replacedMediaSession {
 				continue
 			}
 			if normalizeCastState(status.PlayerState) == "playing" {
@@ -1461,6 +1506,20 @@ func isTransientNetworkError(err error) bool {
 	return false
 }
 
+func (m *Manager) peekSession(req domain.StopRequest) *session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if req.SessionID != "" {
+		return m.sessionsByID[req.SessionID]
+	}
+	for _, sess := range m.sessionsByID {
+		if sess.DeviceID == req.TargetDevice || sess.DeviceName == req.TargetDevice {
+			return sess
+		}
+	}
+	return nil
+}
+
 func (m *Manager) takeSession(req domain.StopRequest) *session {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1875,6 +1934,57 @@ func (m *Manager) storeSession(sess *session) (*session, bool) {
 	return replaced, true
 }
 
+// lockDevice serialises starting and stopping playback on one device. Stop
+// addresses the device, not one session: overlapping a start, it would end the
+// new playback.
+func (m *Manager) lockDevice(ctx context.Context, deviceID string) (unlock func(), err error) {
+	lock := m.deviceLock(deviceID)
+	select {
+	case lock <- struct{}{}:
+		return func() { <-lock }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (m *Manager) deviceLock(deviceID string) chan struct{} {
+	m.deviceLocksMu.Lock()
+	defer m.deviceLocksMu.Unlock()
+	lock := m.deviceLocks[deviceID]
+	if lock == nil {
+		lock = make(chan struct{}, 1)
+		if m.deviceLocks == nil {
+			m.deviceLocks = map[string]chan struct{}{}
+		}
+		m.deviceLocks[deviceID] = lock
+	}
+	return lock
+}
+
+func (m *Manager) activeSession(deviceID string) *session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sessionsByID[m.sessionByDeviceID[deviceID]]
+}
+
+// stopActiveSession ends the device's session before new media starts there.
+// The caller holds the device lock.
+func (m *Manager) stopActiveSession(deviceID string) {
+	if sess := m.activeSession(deviceID); sess != nil {
+		_ = shutdownSession(m.detachSessionByID(sess.ID))
+	}
+}
+
+// shutdownSuperseded releases a Chromecast session whose media was replaced on
+// the receiver.
+func shutdownSuperseded(sess *session) {
+	if sess == nil {
+		return
+	}
+	sess.superseded = true
+	_ = shutdownSession(sess)
+}
+
 func (m *Manager) snapshotSessions() []*session {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1946,9 +2056,21 @@ func (m *Manager) cleanupSweep() {
 		if !m.shouldCleanupSession(sess, now) {
 			continue
 		}
-		detached := m.detachSessionByID(sess.ID)
-		_ = shutdownSession(detached)
+		m.cleanupSession(sess)
 	}
+}
+
+// cleanupSession ends an expired session, unless its device is busy starting
+// or stopping playback; the next sweep looks again.
+func (m *Manager) cleanupSession(sess *session) {
+	lock := m.deviceLock(sess.DeviceID)
+	select {
+	case lock <- struct{}{}:
+	default:
+		return
+	}
+	defer func() { <-lock }()
+	_ = shutdownSession(m.detachSessionByID(sess.ID))
 }
 
 func (m *Manager) observeSession(sess *session, observedAt time.Time) {
@@ -2171,10 +2293,14 @@ func shutdownSessionWithReport(sess *session) sessionShutdownReport {
 		defer sess.playbackMu.Unlock()
 		sess.closed = true
 		if sess.castClient != nil {
-			if err := sess.castClient.Stop(); err != nil {
-				report.stopErrors = append(report.stopErrors, fmt.Sprintf("stop: %v", err))
+			// Stop ends whatever the receiver runs, so a session whose media
+			// was replaced only disconnects.
+			if !sess.superseded {
+				if err := sess.castClient.Stop(); err != nil {
+					report.stopErrors = append(report.stopErrors, fmt.Sprintf("stop: %v", err))
+				}
 			}
-			if err := sess.castClient.Close(true); err != nil {
+			if err := sess.castClient.Close(!sess.superseded); err != nil {
 				report.cleanupWarnings = append(report.cleanupWarnings, fmt.Sprintf("close: %v", err))
 			}
 		}

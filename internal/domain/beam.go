@@ -138,6 +138,7 @@ const (
 	PairStatusPasswordRequired = "password_required"
 	PairStatusWaitingAccept    = "waiting_accept"
 	PairStatusPaired           = "paired"
+	PairStatusNotRequired      = "not_required"
 )
 
 type PairAirPlayResult struct {
